@@ -1379,7 +1379,8 @@
         const profile = await App.fetchProfile(pubkey);
         if (profile) {
           profile.profileFetchedAt = nowSec;
-          if (profile.picture && !App.ChatConsent?.hidesPicture(normalized)) {
+          if (profile.picture && App.ChatConsent && !App.ChatConsent.safePicture(normalized, profile.picture)) return { ...profile, picture: '' };
+          if (profile.picture) {
             const cachedAvatar = await cacheAvatar(profile.picture);
             if (cachedAvatar) {
               profile.picture = cachedAvatar;
@@ -3262,6 +3263,18 @@
     return { ok: true, n: n };
   }
 
+  /** Without a linked device there is nobody to copy the file to, so it must not be uploaded at all. */
+  async function hasLinkedChatDevices() {
+    const S = window.SosAccountSession;
+    if (!S || typeof S.listAuthorizedDevices !== 'function') return false;
+    try {
+      const rows = await S.listAuthorizedDevices(String(App.publicKey || '').toLowerCase(), 'DEVICE_CHAT');
+      return Array.isArray(rows) && rows.length > 0;
+    } catch (_) {
+      return false;
+    }
+  }
+
   async function syncOwnedMediaToLinkedDevices(peer, file, logicalId) {
     const peerNorm = String(peer || '').toLowerCase();
     if (!file || typeof App.uploadMediaForServerFallback !== 'function') return { ok: false, code: 'NO_UPLOAD' };
@@ -3269,6 +3282,7 @@
     const onDevice = !!(linked && linked.role === 'LINKED_DEVICE' && linked.verified === true);
     const primary = !!(App.SosCryptoSigner && typeof App.SosCryptoSigner.hasIdentityKey === 'function' && App.SosCryptoSigner.hasIdentityKey());
     if (!primary && !onDevice) return { ok: false, code: 'NOT_PRIMARY' };
+    if (!onDevice && !(await hasLinkedChatDevices())) return { ok: true, n: 0, code: 'NO_DEVICES' };
     const id = logicalId || ('file-' + Date.now());
     let descriptor;
     try {
@@ -3322,6 +3336,7 @@
     if (!/^[0-9a-f]{64}$/.test(peer) || !logicalId || !o.blob || typeof App.uploadMediaForServerFallback !== 'function') {
       return { ok: false, code: 'BAD_INPUT' };
     }
+    if (!(await hasLinkedChatDevices())) return { ok: true, n: 0, code: 'NO_DEVICES' };
     let descriptor;
     try {
       descriptor = await App.uploadMediaForServerFallback(o.blob, {

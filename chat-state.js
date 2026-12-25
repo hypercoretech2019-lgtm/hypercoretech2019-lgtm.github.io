@@ -888,7 +888,7 @@
     if (!pubkey) return null;
     const normalized = pubkey.toLowerCase();
     // תמונה מכתובת שבחר אדם שעוד לא אושר הייתה מגלה לו את ה-IP שלי
-    if (profile.picture && !/^data:image\//.test(profile.picture) && App.ChatConsent?.hidesPicture(normalized)) {
+    if (profile.picture && App.ChatConsent && !App.ChatConsent.safePicture(normalized, profile.picture)) {
       profile = { ...profile, picture: '' };
     }
     const owners = (typeof window !== 'undefined' && window.__sosVerifiedDeviceOwners) || null;
@@ -994,11 +994,11 @@
   }
 
   /** A person who is not approved yet: a card in the list, without any message. */
-  function noteChatRequest(peerPubkey, name, ts) {
+  function noteChatRequest(peerPubkey, profile, ts) {
+    const name = profile && profile.name;
     const known = name && !isPlaceholderContactName(name, peerPubkey);
-    const contact = ensureContact(peerPubkey, known ? { name, initials: typeof App.getInitials === 'function' ? App.getInitials(name) : '' } : {});
+    const contact = ensureContact(peerPubkey, known ? { name, picture: profile.picture || '', initials: typeof App.getInitials === 'function' ? App.getInitials(name) : '' } : {});
     if (!contact) return;
-    contact.picture = '';
     if (!contact.requestAt) {
       contact.requestAt = ts;
       updateContactMeta(peerPubkey, { lastMessage: 'רוצה לשלוח לך הודעה', timestamp: ts, incrementUnread: true });
@@ -1062,6 +1062,11 @@
     return dropped;
   }
 
+  /** A file sent directly and its relay copy carry the same file id under different prefixes. */
+  function logicalKey(id) {
+    return String(id || '').replace(/^p2p-(?:send|recv)-/, '');
+  }
+
   function appendMessageToConversation(message) {
     if (!message || typeof message !== 'object') return;
     stampMessageTransport(message);
@@ -1120,9 +1125,10 @@
       chatState.conversations.set(key, entry);
     }
     if (message.logicalMessageId) {
+      const wanted = logicalKey(message.logicalMessageId);
       const logicalDup = entry.messages.findIndex((item) => item && (
-        (item.logicalMessageId && item.logicalMessageId === message.logicalMessageId) ||
-        item.id === message.logicalMessageId
+        (item.logicalMessageId && logicalKey(item.logicalMessageId) === wanted) ||
+        logicalKey(item.id) === wanted
       ));
       if (logicalDup !== -1) {
         const existing = entry.messages[logicalDup];
