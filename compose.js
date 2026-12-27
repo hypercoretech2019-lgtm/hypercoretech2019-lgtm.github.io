@@ -32,8 +32,6 @@
     policyCheckbox: document.getElementById('composePolicyCheckbox'),
     rightsCheckbox: document.getElementById('composeRightsCheckbox'),
     publishButton: document.getElementById('composePublishButton'),
-    markAsGame: document.getElementById('composeMarkAsGame'),
-    gameFlagWrap: document.getElementById('composeGameFlagWrap'),
     hashtagsPill: document.getElementById('composeHashtagsPill'),
     hashtagSuggest: document.getElementById('composeHashtagSuggest'),
     hashtagSuggestList: document.getElementById('composeHashtagSuggestList'),
@@ -70,7 +68,6 @@
     bgTextOnly: false,
     bgZoomFx: false,
     fx: null,
-    markAsGame: false,
   };
 
   App.composeState = state;
@@ -105,7 +102,6 @@
     }
     if (elements.bgClear) elements.bgClear.setAttribute('hidden', '');
     syncHasMediaClass();
-    updateGameFlagVisibility();
   }
 
   function hideHashtagSuggest() {
@@ -177,48 +173,6 @@
     const editor = elements.editor || document.getElementById('composeEditor');
     if (!editor) return;
     editor.classList.toggle('compose-editor--has-media', !!state.media);
-  }
-
-  // חלק קומפוזר (compose.js) – הצגת תיבת "זה משחק" כשיש לינק https בטקסט | HYPER CORE TECH
-  function updateGameFlagVisibility() {
-    const wrap = elements.gameFlagWrap;
-    const checkbox = elements.markAsGame;
-    if (!wrap) return;
-
-    const show = state.composeMode === 'text' && !state.media;
-    const text = elements.textarea ? elements.textarea.value : '';
-    const AppLive = window.NostrApp || {};
-    const liveUrl = typeof AppLive.extractHlsUrlFromText === 'function'
-      ? AppLive.extractHlsUrlFromText(text)
-      : '';
-    const autoGame = typeof AppLive.extractGameUrlFromText === 'function'
-      ? AppLive.extractGameUrlFromText(text)
-      : '';
-    const anyLink = typeof AppLive.extractEmbeddableGameUrlFromText === 'function'
-      ? AppLive.extractEmbeddableGameUrlFromText(text)
-      : '';
-
-    if (!show || liveUrl || (!anyLink && !autoGame)) {
-      wrap.hidden = true;
-      if (!show || liveUrl || !anyLink) {
-        state.markAsGame = false;
-        if (checkbox) {
-          checkbox.checked = false;
-          delete checkbox.dataset.userTouched;
-        }
-      }
-      return;
-    }
-
-    // זיהוי אוטומטי — בלי תיבת סימון כפולה לתצוגה | HYPER CORE TECH
-    if (autoGame) {
-      wrap.hidden = true;
-      state.markAsGame = true;
-      if (checkbox) checkbox.checked = true;
-      return;
-    }
-
-    wrap.hidden = false;
   }
 
   function showComposeStep(step) {
@@ -466,6 +420,29 @@
     } catch (err) {
       return { ok: false, error: true, message: (err && err.message) || 'לא הצלחנו לבדוק את זה עכשיו. נסו שוב בעוד רגע.' };
     }
+  }
+
+  /**
+   * Last gate of every way to publish: text and checked media only, no links.
+   * An older post that is being edited keeps the addresses of its own picture or video, and they are checked again.
+   * Returns '' or the message for the user.
+   */
+  async function contentBlocker() {
+    const Check = window.SosNsfwCheck;
+    if (state.media && state.mediaNsfw !== 'ok') {
+      return state.mediaNsfw === 'checking'
+        ? ((Check && Check.CHECKING_MESSAGE) || 'בודקים את התוכן…')
+        : contentCheckMessage({ ok: false });
+    }
+    if (!Check || typeof Check.hasLink !== 'function') return contentCheckMessage({ error: true });
+    const text = elements.textarea ? elements.textarea.value : '';
+    const original = state.editingOriginalId && App.postsById && App.postsById.get ? App.postsById.get(state.editingOriginalId) : null;
+    const own = original ? Check.mediaLinks(original.content) : [];
+    if (Check.hasLink(text.split('\n').filter((line) => !own.includes(line.trim())).join('\n'))) return Check.NO_LINKS_MESSAGE;
+    if (!own.length || !Check.mediaLinks(text).length) return '';
+    setStatus(Check.CHECKING_MESSAGE);
+    const verdict = await Check.checkText(text);
+    return verdict.ok ? '' : Check.messageFor(verdict, true);
   }
 
   async function handleMediaInput(event) {
@@ -1419,13 +1396,6 @@
     if (elements.termsAck) {
       elements.termsAck.checked = false;
     }
-    state.markAsGame = false;
-    if (elements.markAsGame) {
-      elements.markAsGame.checked = false;
-      delete elements.markAsGame.dataset.userTouched;
-    }
-    if (elements.gameFlagWrap) elements.gameFlagWrap.hidden = true;
-    setComposeGameMode(false);
     updateTextToolsVisibility();
     hideHashtagSuggest();
     updateComposeLegalState();
@@ -1455,20 +1425,6 @@
       return null;
     }
 
-    const AppLive = window.NostrApp || {};
-    const liveUrl = (!state.media && typeof AppLive.extractHlsUrlFromText === 'function')
-      ? AppLive.extractHlsUrlFromText(textContent)
-      : '';
-    const autoGameUrl = (!state.media && !liveUrl && typeof AppLive.extractGameUrlFromText === 'function')
-      ? AppLive.extractGameUrlFromText(textContent)
-      : '';
-    const forcedGameUrl = (!state.media && !liveUrl && (state.markAsGame || (elements.markAsGame && elements.markAsGame.checked))
-      && typeof AppLive.extractEmbeddableGameUrlFromText === 'function')
-      ? AppLive.extractEmbeddableGameUrlFromText(textContent)
-      : '';
-    const gameUrl = autoGameUrl || forcedGameUrl || '';
-    const gameForced = !!(gameUrl && (!autoGameUrl || (state.markAsGame || elements.markAsGame?.checked)));
-
     const parts = [];
     if (textContent) {
       parts.push(textContent);
@@ -1483,14 +1439,6 @@
       } else if (state.media.dataUrl) {
         parts.push(state.media.dataUrl);
       }
-    }
-
-    // אם יש לינק HLS בטקסט — מוודאים שהוא בשורה נפרדת בתוכן | HYPER CORE TECH
-    if (liveUrl && !parts.some((p) => String(p).includes(liveUrl))) {
-      parts.push(liveUrl);
-    }
-    if (gameUrl && !parts.some((p) => String(p).includes(gameUrl))) {
-      parts.push(gameUrl);
     }
 
     const content = parts.join('\n');
@@ -1518,12 +1466,6 @@
       mediaTags.push(['t', 'sos-album']);
     } else if (state.media && state.media.type === 'image' && state.media.url) {
       mediaTags.push(['media', state.media.mimeType || 'image/webp', state.media.url]);
-    } else if (liveUrl) {
-      mediaTags.push(['media', 'application/vnd.apple.mpegurl', liveUrl]);
-      mediaTags.push(['t', 'live-hls']);
-    } else if (gameUrl) {
-      mediaTags.push(['media', 'text/html', gameUrl]);
-      mediaTags.push(['t', 'game-embed']);
     }
 
     return {
@@ -1531,9 +1473,6 @@
       text: textContent,
       media: state.media,
       mediaTags,
-      liveUrl: liveUrl || null,
-      gameUrl: gameUrl || null,
-      gameForced: gameForced || false,
       // חלק קומפוזר – החזרת מזהה הפוסט המקורי (אם בעריכה)
       originalId: state.editingOriginalId || null,
     };
@@ -1745,20 +1684,11 @@
 
     if (elements.textarea) {
       elements.textarea.addEventListener('input', () => {
-        updateComposeLivePreview();
         if (!window.NostrApp?.bg) {
           if (!state.media && state.backgroundActive && state.bgImage) {
             regenerateBackgroundMedia();
           }
         }
-      });
-    }
-
-    if (elements.markAsGame) {
-      elements.markAsGame.addEventListener('change', () => {
-        elements.markAsGame.dataset.userTouched = '1';
-        state.markAsGame = !!elements.markAsGame.checked;
-        updateComposeLivePreview();
       });
     }
 
@@ -1835,8 +1765,19 @@
           state.media = { type: 'image', dataUrl: mediaDataUrl };
         }
         if (state.media) {
-          state.mediaNsfw = 'ok';
+          const draftToken = (state.mediaNsfwToken || 0) + 1;
+          state.mediaNsfwToken = draftToken;
+          state.mediaNsfw = 'checking';
           showMediaPreview(state.media);
+          Promise.resolve(window.SosNsfwCheck ? window.SosNsfwCheck.checkLink(mediaDataUrl) : { ok: false, error: true }).then((verdict) => {
+            if (draftToken !== state.mediaNsfwToken) return;
+            state.mediaNsfw = verdict.ok ? 'ok' : 'blocked';
+            if (!verdict.ok) {
+              clearMediaPreview();
+              setStatus(contentCheckMessage(verdict), 'error');
+            }
+            updateComposeLegalState();
+          });
         } else {
           clearMediaPreview();
         }
@@ -1855,71 +1796,6 @@
   function clearEditing() {
     // חלק קומפוזר – ניקוי מצב העריכה בלבד (ללא מחיקת תוכן הטיוטה)
     state.editingOriginalId = null;
-  }
-
-  // חלק קומפוזר (compose.js) – תצוגה מקדימה כשמזהים לינק ערוץ חי / משחק בטקסט | HYPER CORE TECH
-  function setComposeGameMode(active) {
-    if (elements.editor) {
-      elements.editor.classList.toggle('is-compose-game', !!active);
-    }
-  }
-
-  function updateComposeLivePreview() {
-    const container = elements.previewContainer;
-    if (!container) return;
-
-    const existing = container.querySelector('.compose-live-preview');
-    if (existing) existing.remove();
-    const existingGame = container.querySelector('.compose-game-preview');
-    if (existingGame) existingGame.remove();
-
-    if (state.media || state.composeMode !== 'text') {
-      setComposeGameMode(false);
-      updateGameFlagVisibility();
-      return;
-    }
-
-    const text = elements.textarea ? elements.textarea.value : '';
-    const AppLive = window.NostrApp || {};
-    const liveUrl = typeof AppLive.extractHlsUrlFromText === 'function'
-      ? AppLive.extractHlsUrlFromText(text)
-      : '';
-    const autoGameUrl = (!liveUrl && typeof AppLive.extractGameUrlFromText === 'function')
-      ? AppLive.extractGameUrlFromText(text)
-      : '';
-    const markGame = !!(state.markAsGame || elements.markAsGame?.checked);
-    const forcedGameUrl = (!liveUrl && markGame && typeof AppLive.extractEmbeddableGameUrlFromText === 'function')
-      ? AppLive.extractEmbeddableGameUrlFromText(text)
-      : '';
-    const gameUrl = autoGameUrl || forcedGameUrl || '';
-
-    updateGameFlagVisibility();
-    setComposeGameMode(!!gameUrl);
-
-    if (!liveUrl && !gameUrl) {
-      if (!state.media) {
-        container.classList.remove('is-visible');
-        container.setAttribute('hidden', '');
-      }
-      return;
-    }
-
-    const preview = liveUrl
-      ? (typeof AppLive.buildComposeLivePreview === 'function' ? AppLive.buildComposeLivePreview(liveUrl, text) : null)
-      : (typeof AppLive.buildComposeGamePreview === 'function' ? AppLive.buildComposeGamePreview(gameUrl) : null);
-    if (!preview) return;
-
-    if (elements.previewImage) elements.previewImage.style.display = 'none';
-    if (elements.previewVideo) elements.previewVideo.style.display = 'none';
-    container.appendChild(preview);
-    container.classList.add('is-visible');
-    container.removeAttribute('hidden');
-    // במצב משחק התצוגה עצמה מספיקה — בלי סטטוס כפול שתופס גובה | HYPER CORE TECH
-    if (liveUrl) {
-      setStatus('זוהה ערוץ חי — יפורסם עם תג LIVE IPTV', 'success');
-    } else {
-      resetStatus();
-    }
   }
 
   // חלק קומפוזר (compose.js) – פרסום פוסט: דחיסת וידאו → בניית payload → חתימה ופרסום | HYPER CORE TECH
@@ -1945,17 +1821,13 @@
         return;
       }
       resetStatus();
-      if (state.media && state.mediaNsfw !== 'ok') {
-        const Check = window.SosNsfwCheck;
-        setStatus(
-          state.mediaNsfw === 'checking'
-            ? ((Check && Check.CHECKING_MESSAGE) || 'בודקים את התוכן…')
-            : ((Check && Check.BLOCKED_MESSAGE) || 'עמכם הסליחה, אי אפשר לשתף את זה. יש כאן תוכן לא הולם. בחרו תמונה או סרטון אחר.'),
-          'error'
-        );
+      const blocker = await contentBlocker();
+      if (blocker) {
+        fail(blocker);
         stopAnim();
         return;
       }
+      resetStatus();
 
       // קריטי: מדיה ממתינה (וידאו או תמונה) תמיד עוברת דחיסה+העלאה לפני בניית ה-payload | HYPER CORE TECH
       const hasPendingMedia =
@@ -2055,6 +1927,7 @@
     // חלק וידאו – עיבוד והעלאת וידאו לפני פרסום (חובה לכל מסלול)
     processAndUploadVideo,
     ensureVideoReadyForPublish,
+    composeContentBlocker: contentBlocker,
   });
 
   // פונקציות נפרדות לתמונה ווידיאו

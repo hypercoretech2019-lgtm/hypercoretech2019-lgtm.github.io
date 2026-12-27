@@ -2967,10 +2967,11 @@
   function registerAdmin2faAttestation(event) {
     const A = App.Admin2faProtocol;
     if (!A || !event || event.kind !== A.ATTESTATION_KIND) return false;
-    if (!A.ingestAttestations([event])) return false;
+    const added = A.ingestAttestations([event]) > 0;
     const e = Array.isArray(event.tags) ? event.tags.find((t) => Array.isArray(t) && t[0] === 'e') : null;
     const pending = e ? pendingAdmin2fa.get(String(e[1])) : null;
-    if (!pending) return true;
+    // The group sync may have stored the same co-signature a moment earlier; the waiting removal still has to go on.
+    if (!pending || !A.attestationsFor(pending.id).length) return added;
     pendingAdmin2fa.delete(pending.id);
     if (pending.kind === 5) registerDeletion(pending);
     else if (pending.kind === 39002) registerModeration(pending);
@@ -3613,6 +3614,7 @@
     return null;
   }
 
+  /** Uploaded pictures and videos only; other links (YouTube, channels, sites) are not shown. */
   function createMediaHtml(links = [], hashMap = new Map(), mirrorsMap = new Map()) {
     if (!Array.isArray(links) || links.length === 0) {
       return '';
@@ -3636,17 +3638,6 @@
     return links
       .map((link) => {
         if (!link) return '';
-
-        const youtubeId = parseYouTube(link);
-        if (youtubeId) {
-          const thumbUrl = `https://i.ytimg.com/vi/${youtubeId}/hqdefault.jpg`;
-          return `
-            <div class="feed-media feed-media--youtube" data-youtube-id="${youtubeId}">
-              <img class="feed-media__thumb" src="${thumbUrl}" alt="תצוגה מקדימה של YouTube">
-              <span class="feed-media__play"><i class="fa-solid fa-play"></i></span>
-            </div>
-          `;
-        }
 
         const imgUrl = safeImg(link);
         if (imgUrl && (String(link).startsWith('data:image') || /\.(png|jpe?g|gif|webp|avif)$/i.test(String(link).split('?')[0]))) {
@@ -3686,26 +3677,21 @@
             const src = escapeAttr(hrefUrl);
             return `<div class="feed-media"><img src="${src}" alt="תמונה מצורפת"></div>`;
           }
-          // חלק פיד (feed.js) – קישורים חיצוניים ללא סיומת תמונה/וידאו מוצגים כקישור בלבד כדי למנוע שגיאות טעינה
-          let displayLabel = hrefUrl;
-          try {
-            const parsed = new URL(hrefUrl);
-            displayLabel = `${parsed.hostname}${parsed.pathname}` || hrefUrl;
-          } catch (err) {
-            // חלק פיד (feed.js) – במקרה של קישור לא חוקי נשאיר את הכתובת המקורית בלי קריסה
-            console.warn('External link formatting failed', err);
-          }
-          if (displayLabel.length > 60) {
-            displayLabel = `${displayLabel.slice(0, 57)}...`;
-          }
-          const safeLabel = typeof App.escapeHtml === 'function' ? App.escapeHtml(displayLabel) : displayLabel;
-          return `<div class="feed-media feed-media--link"><a href="${escapeAttr(hrefUrl)}" target="_blank" rel="noopener noreferrer">${safeLabel}</a></div>`;
+          return '';
         }
 
         return '';
       })
       .filter(Boolean)
       .join('');
+  }
+
+  /** A post that holds nothing but links that are not shown (YouTube, channels, sites). */
+  function isOnlyLinks(event) {
+    const lines = String(event.content || '').split('\n').map((l) => l.trim()).filter(Boolean);
+    if (!lines.length || !lines.every((l) => /^https?:\/\//i.test(l))) return false;
+    const tagged = (Array.isArray(event.tags) ? event.tags : []).filter((t) => Array.isArray(t) && t[0] === 'media' && t[2]).map((t) => t[2]);
+    return !createMediaHtml(lines.concat(tagged));
   }
 
   // חלק infinite scroll (feed.js) – משתנים גלובליים לניהול טעינה הדרגתית
@@ -3755,7 +3741,7 @@
         return false;
       }
       if (isAuthorSuppressed(event.pubkey, event.created_at)) return false;
-      return true;
+      return !isOnlyLinks(event);
     });
 
     if (!visibleEvents.length) {
@@ -4844,6 +4830,11 @@ async function loadFeed() {
     if (!gated.ok) {
       console.warn('Post denied by membership policy', gated.code);
       App.setComposeStatus?.(App.ApprovalGate.message(gated.code), 'error');
+      return;
+    }
+    const blocker = await App.composeContentBlocker();
+    if (blocker) {
+      App.setComposeStatus?.(blocker, 'error');
       return;
     }
 
