@@ -1,11 +1,11 @@
 {
-    "url":  "https://sos010.com/downloads/SOS-1.0.124.apk",
-    "published":  true,
-    "releasedAt":  "2026-09-20",
-    "version":  "1.0.124",
-    "sha256":  "5CFB9DCEE8E8153A74704972B1A0C561F4D53E8BC02ED4E249DE026E10700919",
-    "channel":  "production",
-    "note":  "Sole production APK is the tracked file downloads/SOS-1.0.124.apk. Native cold-answer handoff. Download it from the site. Do not keep a second copy in GitHub Releases.",
-    "versionCode":  125,
-    "file":  "SOS-1.0.124.apk"
+    "url": "https://sos010.com/downloads/SOS-1.0.151.apk",
+    "published": true,
+    "releasedAt": "2027-01-01",
+    "version": "1.0.151",
+    "sha256": "275681DF2A59A8202F45370B44E4CE14D3136D3E3DC6DDDA024EF833619AB1D0",
+    "channel": "production",
+    "note": "The production APK is the tracked file downloads/SOS-1.0.151.apk. Download it from the site.",
+    "versionCode": 152,
+    "file": "SOS-1.0.151.apk"
 }
