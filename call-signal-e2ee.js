@@ -17,7 +17,7 @@
     'wss://relay.snort.social',
     'wss://nos.lol',
     'wss://nostr-relay.xbytez.io',
-    'wss://nostr-02.uid.ovh',
+    'wss://nostr.satsmonitor.org',
   ];
   const WEB_RECOVERY_MAX_MS = 20000;
   const WEB_RECOVERY_INTERVAL_MS = 750;
@@ -789,7 +789,9 @@
         const sid = typeof unwrapped.sessionId === 'string' ? unwrapped.sessionId : '';
         const active = activeCallSessionId(unwrapped.media);
         const tombstoned = !!(sid && isSessionTombstoned(sid));
-        const mismatch = shouldDropOldSessionDisconnect(active, sid, tombstoned);
+        let mismatch = shouldDropOldSessionDisconnect(active, sid, tombstoned);
+        // Answered from a closed app: the hang-up of an earlier call may be read before the call that was answered.
+        try { if (!mismatch && !active && sid && window.SosNativeShell?.isOtherSecureCallActive?.(sid)) mismatch = true; } catch (_e) {}
         if (tombstoned || mismatch) {
           try { console.log('CALL_OLD_SESSION_DISCONNECT_DROP'); } catch (_e) {}
           if (sid && mismatch && !tombstoned) markSessionTerminalFromJs(sid, 'ENDED');
@@ -2326,7 +2328,8 @@
       try { console.log('CALL_SEND_POLICY_REQUIRED'); } catch (_e) {}
       try {
         const res = await publishGiftWrappedCallSignal(opts);
-        await scheduleDeviceFanout(opts);
+        // The signal is already with the person. Looking up their linked computers can take seconds: never wait for it.
+        scheduleDeviceFanout(opts).catch(() => {});
         try {
           console.log('CALL_SEND_RETURN_OK');
         } catch (_e) {}

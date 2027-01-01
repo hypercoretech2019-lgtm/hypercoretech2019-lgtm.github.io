@@ -150,7 +150,22 @@
     } catch (_) {}
   }
 
+  // An offer kept on the phone is usable only with the session it belongs to, while that call is alive,
+  // and only when no newer signal is still waiting to be read.
+  function keptOfferIsUsable(offer) {
+    if (!window.SosNativeShell) return true;
+    const sid = String(offer?.sessionId || '');
+    if (sid.length < 16) return false;
+    try { if (typeof App.isCallSessionTerminal === 'function' && App.isCallSessionTerminal(sid)) return false; } catch (_) {}
+    try { if (Number(window.SosNativeShell.peekPendingSecureWrapCount?.()) > 0) return false; } catch (_) {}
+    return true;
+  }
+
   function persistIncomingOffer(peerPubkey, offer) {
+    try {
+      const hit = App.CallSignalE2ee?.getCachedSecureOffer?.(String(peerPubkey || '').toLowerCase());
+      if (hit && hit.sessionId && hit.offer?.sdp && hit.offer.sdp === offer?.sdp) offer = Object.assign({}, offer, { sessionId: String(hit.sessionId) });
+    } catch (_) {}
     try {
       const peer = String(peerPubkey || '').toLowerCase();
       sessionStorage.setItem('sos_pending_voice_offer', JSON.stringify({
@@ -181,6 +196,7 @@
         const peer = String(parsed.peer || peerPubkey || '').toLowerCase();
         if (!offer?.type || !offer?.sdp) return null;
         if (peerPubkey && peer && peer !== String(peerPubkey).toLowerCase()) return null;
+        if (!keptOfferIsUsable(offer)) return null;
         incomingOffer = offer;
         incomingOfferPeer = peer || String(peerPubkey || '').toLowerCase() || incomingOfferPeer;
         return offer;
@@ -230,6 +246,17 @@
       return incomingOffer;
     }
     const peerWanted = String(peerPubkey || '').toLowerCase();
+    // The verified offer of this person may have arrived while Answer was already running.
+    try {
+      const api = App.CallSignalE2ee;
+      const hit = api && typeof api.getCachedSecureOffer === 'function' ? api.getCachedSecureOffer(peerWanted) : null;
+      if (hit && hit.media === 'voice' && hit.offer?.type && hit.offer?.sdp && String(hit.sessionId || '').length >= 16) {
+        incomingOffer = hit.offer;
+        incomingOfferPeer = peerWanted;
+        console.log('CALL_HYDRATE_SECURE');
+        return incomingOffer;
+      }
+    } catch (_) {}
 
     const trySecureUnwrap = async (eventObj) => {
       if (!eventObj || eventObj.kind !== 1059) return null;
@@ -359,6 +386,11 @@
           bridge.requestMediaPermissions(false);
         }
       }
+    } catch (_) {}
+    // Allowed already: a page that is just coming to the front can turn this short wait into 2 seconds.
+    try {
+      const shell = window.SosNativeShell;
+      if (shell && typeof shell.hasMicPermission === 'function' && shell.hasMicPermission()) return;
     } catch (_) {}
     // קצר מאוד – הרשאות אמורות להיות מוכנות מחימום בזמן צלצול | HYPER CORE TECH
     await new Promise((r) => setTimeout(r, 40));
@@ -527,6 +559,8 @@
   // חלק שיחות קול (chat-voice-call-ui.js) – עדכון סטטוס שיחה והסתרת כותרת עליונה בעת חיבור | HYPER CORE TECH
   function updateCallStatus(status) {
     if (!callDialog) return;
+    // Setup steps that finish after the line is up must not take the status back
+    try { if (status === 'מתחבר...' && App.voiceCall?.getState?.()?.isCallActive) return; } catch (_) {}
 
     const statusEl = callDialog.querySelector('.voice-call-dialog__status');
     if (statusEl) {
@@ -1159,6 +1193,7 @@
         const sid = (st && st.callSessionId) || '';
         window.__sosAcceptCancelSession = sid || window.__sosAcceptCancelSession || 'dead';
         window.__sosAcceptCancelPeer = peer;
+        window.__sosAcceptCancelAt = Date.now();
         window.__sosNativePendingAnswer = null;
         window.__sosAcceptInFlight = false;
         incomingOffer = null;
@@ -1319,10 +1354,26 @@
     try { console.log('CALL_RING_OFFER_READY'); } catch (_) {}
   };
 
+  /** An answer that failed blocks its own call only. A new call from the same person can be answered. */
+  function forgetCancelOfOlderCall(peer) {
+    try {
+      if (!window.__sosAcceptCancelSession && !window.__sosAcceptCancelPeer) return;
+      // The app repeats one Answer within 3 seconds. Later than that it is a new call, maybe before its offer is here.
+      const old = Date.now() - (Number(window.__sosAcceptCancelAt) || 0) > 8000;
+      const api = App.CallSignalE2ee;
+      const hit = api && typeof api.getCachedSecureOffer === 'function' ? api.getCachedSecureOffer(peer) : null;
+      const sid = hit && hit.media === 'voice' ? String(hit.sessionId || '') : '';
+      if (sid ? sid === window.__sosAcceptCancelSession : !old) return;
+      window.__sosAcceptCancelSession = '';
+      window.__sosAcceptCancelPeer = '';
+    } catch (_) {}
+  }
+
   // חלק שיחות קול (chat-voice-call-ui.js) – callbacks מהמודול הראשי
   App.onVoiceCallIncoming = function(peerPubkey, offer) {
     console.log('Incoming call from', peerPubkey.slice(0, 8));
     const peer = peerPubkey ? String(peerPubkey).toLowerCase() : '';
+    forgetCancelOfOlderCall(peer);
     try { console.log('CALL_COLD_JS_READY'); } catch (_) {}
 
     // דחייה ממתינה מ-APK – שולחים disconnect בלי לפתוח UI | HYPER CORE TECH
@@ -1617,6 +1668,7 @@
     }
     const peer = peerPubkey ? String(peerPubkey).toLowerCase() : (incomingOfferPeer || '');
     if (!peer) return false;
+    forgetCancelOfOlderCall(peer);
 
     // אחרי הצלחה – retries מ-MainActivity לא יריצו accept שוב | HYPER CORE TECH
     if (window.__sosAcceptSucceededPeer === peer) {
@@ -1724,6 +1776,7 @@
           if (sid && typeof App.isCallSessionTerminal === 'function' && App.isCallSessionTerminal(sid)) {
             console.log('CALL_AUTO_ACCEPT_CANCEL reason=terminal session=' + sid.slice(0, 8));
             window.__sosAcceptCancelPeer = peer;
+            window.__sosAcceptCancelAt = Date.now();
             window.__sosAcceptCancelSession = sid;
             window.__sosNativePendingAnswer = null;
             window.__sosAcceptInFlight = false;

@@ -959,6 +959,34 @@ function loadFeedImage(img, url, alt) {
   feedImageObserver.observe(img);
 }
 
+// ---- what background-keeper.js uses: the list, what was not seen yet, and the files of a post
+const isOnDevice = (hash) => !!App.mediaCacheHashSet?.has?.(hash);
+
+function postFiles(video) {
+  const list = video?.videoUrl
+    ? [{ hash: videoMediaHash(video), url: video.videoUrl, mirrors: video.mirrors, type: 'video/mp4' }]
+    : (video?.imageUrls?.length ? video.imageUrls : [video?.imageUrl]).filter(Boolean)
+      .map((url) => ({ hash: videoMediaHash({ mirrors: [url] }), url, mirrors: [], type: 'image/webp' }));
+  return list.filter((f) => /^[0-9a-f]{64}$/.test(f.hash || ''));
+}
+
+async function keepPicture({ hash, url }) {
+  for (const from of [url, App.CommunityServer?.fileUrl(hash)].filter(Boolean)) {
+    try {
+      const res = await fetch(from, { mode: 'cors', signal: AbortSignal.timeout(20000) });
+      if (!res.ok) continue;
+      const file = await res.blob();
+      const digest = new Uint8Array(await window.crypto.subtle.digest('SHA-256', await file.arrayBuffer()));
+      if (Array.from(digest).map((b) => b.toString(16).padStart(2, '0')).join('') !== hash) continue;
+      await App.cacheMedia(from, hash, file, file.type || 'image/webp');
+      Promise.resolve(App.registerFileAvailability?.(hash, file, file.type || 'image/webp')).catch(() => {});
+      return file;
+    } catch (_) {}
+  }
+  return null;
+}
+
+
 // חלק מדיה ציבורית (videos.js) – סדר מועמדים קנוני, בלי ניסיון כפול לאותו URL | HYPER CORE TECH
 const mediaHostPenaltyUntil = new Map();
 
@@ -1012,11 +1040,21 @@ function buildPublicMediaCandidates(url, hash, mirrors) {
   groups.push(all.filter((u) => !taken.has(u)));
   const ordered = [].concat(...groups);
   // שרת שנכשל ב־503 / timeout לאחרונה — לסוף התור (יציב) | HYPER CORE TECH
-  return ordered.filter((u) => !isMediaHostPenalized(u)).concat(ordered.filter((u) => isMediaHostPenalized(u)));
+  // A server that did not have the last files is asked last, also after one that was slow.
+  const turn = (u) => (missesInRow.get(mediaUrlHost(u)) >= 3 ? 2 : isMediaHostPenalized(u) ? 1 : 0);
+  return [0, 1, 2].flatMap((n) => ordered.filter((u) => turn(u) === n));
 }
 
 /** Addresses that answered "no such file" in this visit. */
 const missingMediaUrls = new Set();
+const missesInRow = new Map(); // server -> how many of the last files it did not have
+
+function noteMissing(url) {
+  if (missingMediaUrls.has(url)) return;
+  missingMediaUrls.add(url);
+  const host = mediaUrlHost(url);
+  missesInRow.set(host, (missesInRow.get(host) || 0) + 1);
+}
 
 function probePublicMediaStatus(url) {
   if (typeof fetch !== 'function' || typeof AbortController === 'undefined') return Promise.resolve('transient');
@@ -1025,7 +1063,7 @@ function probePublicMediaStatus(url) {
   return fetch(url, { method: 'HEAD', mode: 'cors', cache: 'no-store', signal: ctrl.signal })
     .then((res) => {
       if (res.status === 404 || res.status === 410) {
-        missingMediaUrls.add(url);
+        noteMissing(url);
         return 'missing';
       }
       if (res.ok) return 'invalid';
@@ -1085,6 +1123,7 @@ async function resolvePublicFeedMedia(videoEl, url, hash, mirrors) {
       console.log('[videos] media candidate', { id8, idx, total: candidates.length, ref });
       const result = await tryPublicMediaCandidate(videoEl, candidate, timeoutMs);
       if (result === 'ok') {
+        missesInRow.delete(mediaUrlHost(candidate));
         videoEl.dataset.mediaSource = candidate;
         delete videoEl.dataset.sosResolving;
         armViewDrivenMediaPersist(videoEl, candidate, hash);
@@ -1116,6 +1155,7 @@ async function resolvePublicFeedMedia(videoEl, url, hash, mirrors) {
 }
 
 const SERVER_FILE_MAX_BYTES = 25 * 1024 * 1024;
+const PATIENT_FILE_MAX_BYTES = 80 * 1024 * 1024; // in the background, when nobody waits for the video
 const streamOnlyHosts = new Set();   // servers that do not let the page keep the file
 let slowUntil = 0;                   // on a slow connection videos are streamed, so that they are ready to watch sooner
 const SLOW_MS = 60000;
@@ -1124,23 +1164,29 @@ const streamedForSpeed = new Set();  // files that were too slow to wait for; no
 /**
  * The whole file from the server, once: the same copy is played, kept and shared with other users.
  * When it is not about to finish — on the first screen (`quick`) or on a slow connection — null, and the video is streamed.
+ * `patient`: nobody waits for it (background-keeper.js), so a slow or large file is finished and every address is tried.
  */
-async function downloadServerFileOnce(url, hash, mirrors, quick) {
+async function downloadServerFileOnce(url, hash, mirrors, quick, patient = false) {
+  const maxBytes = patient ? PATIENT_FILE_MAX_BYTES : SERVER_FILE_MAX_BYTES;
+  const stallMs = patient ? 30000 : 12000;
   if (!hash || !window.crypto?.subtle || typeof App.cacheMedia !== 'function' || isSaveDataRequested()) return null;
-  if (Date.now() < slowUntil) {
+  if (!patient && Date.now() < slowUntil) {
     streamedForSpeed.add(hash);
     return null;
   }
   for (const candidate of buildPublicMediaCandidates(url, hash, mirrors)) {
     if (missingMediaUrls.has(candidate)) continue;
     const host = mediaUrlHost(candidate);
-    if (/primal\.net$/i.test(host) || streamOnlyHosts.has(host)) return null;
+    if ((/primal\.net$/i.test(host) && !window.SosBackground?.fetchesFiles) || streamOnlyHosts.has(host)) {
+      if (patient) continue;
+      return null;
+    }
     const ctrl = new AbortController();
-    let timer = setTimeout(() => ctrl.abort(), quick ? 1200 : 12000);
+    let timer = setTimeout(() => ctrl.abort(), quick ? 1200 : stallMs);
     try {
       const res = await fetch(candidate, { mode: 'cors', signal: ctrl.signal });
       if (res.status === 404 || res.status === 410) {
-        missingMediaUrls.add(candidate);
+        noteMissing(candidate);
         continue;
       }
       if (!res.ok || !res.body) {
@@ -1148,7 +1194,7 @@ async function downloadServerFileOnce(url, hash, mirrors, quick) {
         continue;
       }
       const size = Number(res.headers.get('content-length') || 0);
-      if (size > SERVER_FILE_MAX_BYTES) {
+      if (size > maxBytes) {
         ctrl.abort();
         return null;
       }
@@ -1162,11 +1208,11 @@ async function downloadServerFileOnce(url, hash, mirrors, quick) {
         parts.push(value);
         got += value.length;
         clearTimeout(timer);
-        timer = setTimeout(() => ctrl.abort(), 12000);
+        timer = setTimeout(() => ctrl.abort(), stallMs);
         const spent = Date.now() - startedAt;
-        if (got > SERVER_FILE_MAX_BYTES || (spent > (quick ? 400 : 800) && (!size || (spent * (size - got)) / got > (quick ? 900 : 6000)))) {
+        if (got > maxBytes || (!patient && spent > (quick ? 400 : 800) && (!size || (spent * (size - got)) / got > (quick ? 900 : 6000)))) {
           ctrl.abort();
-          if (got <= SERVER_FILE_MAX_BYTES) {
+          if (got <= maxBytes) {
             slowUntil = Date.now() + SLOW_MS;
             streamedForSpeed.add(hash);
           }
@@ -1180,6 +1226,7 @@ async function downloadServerFileOnce(url, hash, mirrors, quick) {
       await App.cacheMedia(candidate, hash, blob, blob.type, { pinned: true });
       Promise.resolve(App.registerFileAvailability?.(hash, blob, blob.type)).catch(() => {});
       App.recordP2PDownload?.('blossom', hash);
+      missesInRow.delete(host);
       return blob;
     } catch (err) {
       if (err?.name === 'AbortError') {
@@ -1190,6 +1237,7 @@ async function downloadServerFileOnce(url, hash, mirrors, quick) {
       } else {
         streamOnlyHosts.add(host);
       }
+      if (patient) continue;
       return null;
     } finally {
       clearTimeout(timer);
@@ -2527,6 +2575,38 @@ App.maybeResumeFeedAfterChat = maybeResumeFeedAfterChat;
 App.hideLoadingAnimation = hideLoadingAnimation;
 App.showLoadingAnimation = showLoadingAnimation;
 
+App.feedKeeper = {
+  /** Only for the hidden page: the list that is kept on the device. */
+  async open() {
+    await waitForApp();
+    await Promise.race([loadDeletionsFirst(), sleepMs(6000)]);
+    hydrateFeedFromCache();
+  },
+  refresh: () => loadVideos(),
+  /** The next posts by the viewer's own order that were not seen yet. */
+  unseen(limit) {
+    const seen = new Set(feedSeen);
+    return getDisplayVideos().filter((v) => v?.id && !seen.has(v.id)).slice(0, limit);
+  },
+  missingFiles: (video) => postFiles(video).filter((f) => !isOnDevice(f.hash)),
+  /** The videos on the screen come first. */
+  busy: () => !bootGate.released || isProcessingVideoQueue || isFeedHeavyWorkPaused(),
+  /** Asks once who holds these files, instead of once for each. */
+  whoHolds: (files) => App.lookUpHolders?.(files.map((f) => f.hash)),
+  /** From other users first, and from the server only when nobody has it. Returns its size, or 0. */
+  async keep(file, usersOnly = false) {
+    let got = await App.downloadFromUsers?.(file.hash, file.type, file.url).catch(() => null);
+    if (!got && !usersOnly) got = file.type.startsWith('image/') ? await keepPicture(file) : await downloadServerFileOnce(file.url, file.hash, file.mirrors, false, true);
+    return isOnDevice(file.hash) ? got?.size || 1 : 0;
+  },
+  /** Files of posts that were already seen: the only ones that make room for new ones. */
+  seenFiles() {
+    const seen = new Set(feedSeen);
+    const wanted = new Set(this.unseen(200).flatMap(postFiles).map((f) => f.hash));
+    return new Set((state.videos || []).filter((v) => seen.has(v?.id)).flatMap(postFiles).map((f) => f.hash).filter((h) => !wanted.has(h)));
+  },
+};
+
 try {
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'visible') {
@@ -2560,6 +2640,7 @@ const BOOT_READY_POST_COUNT = 2;
 const BOOT_CANDIDATE_WINDOW = 6;
 const BOOT_YOUTUBE_ELIGIBLE = false;
 const BOOT_MEDIA_TIMEOUT_MS = 20000;
+const BOOT_LOCAL_AFTER_MS = [1200, 2500]; // not seen yet, already seen
 const BOOT_SAFETY_TIMEOUT_MS = 45000;
 
 const bootGate = {
@@ -4634,6 +4715,51 @@ function updateCardAuthorUi(video) {
   }
 }
 
+const isStubAuthorName = (name, pubkey) => !name || name === 'משתמש' || name === `משתמש ${String(pubkey || '').slice(0, 8)}`;
+
+/** A name or picture that arrived from the servers goes to every post of that person, on screen and in the saved feed. */
+let authorSaveTimer = 0;
+function applyAuthorProfile(pubkey, profile) {
+  if (!pubkey || !profile || isStubAuthorName(profile.name, pubkey)) return;
+  let changed = false;
+  state.videos.forEach((video) => {
+    if (video?.p2pLive || String(video?.pubkey || '').toLowerCase() !== pubkey) return;
+    const picture = profile.picture || video.authorPicture || '';
+    if (video.authorName === profile.name && (video.authorPicture || '') === picture) return;
+    video.authorName = profile.name;
+    video.authorPicture = picture;
+    if (profile.initials) video.authorInitials = profile.initials;
+    changed = true;
+    updateCardAuthorUi(video);
+  });
+  if (!changed) return;
+  clearTimeout(authorSaveTimer);
+  authorSaveTimer = setTimeout(() => saveFeedCache(state.videos), 3000);
+}
+(window.NostrApp || (window.NostrApp = {})).onAuthorProfile = applyAuthorProfile;
+
+/** A post that is drawn without its author's name: use what is known by now, or ask once (and once more if no server answered). */
+const authorAsked = new Set();
+function completeAuthor(video) {
+  const app = window.NostrApp || {};
+  const key = String(video?.pubkey || '').toLowerCase();
+  if (!key || !isStubAuthorName(video.authorName, key)) return;
+  const known = app.profileCache?.get?.(key);
+  if (known && !isStubAuthorName(known.name, key)) {
+    video.authorName = known.name;
+    video.authorPicture = known.picture || '';
+    if (known.initials) video.authorInitials = known.initials;
+    return;
+  }
+  if (authorAsked.has(key) || typeof app.fetchProfile !== 'function') return;
+  authorAsked.add(key);
+  const ask = () => Promise.resolve(app.fetchProfile(key)).catch(() => null);
+  ask().then((profile) => {
+    if (profile && !isStubAuthorName(profile.name, key)) return;
+    setTimeout(() => { app.profileMissAt?.delete?.(key); ask(); }, 20000);
+  });
+}
+
 async function loadBootMetaForPosts(posts) {
   const app = window.NostrApp || {};
   const ids = posts.map((p) => p.id).filter(Boolean);
@@ -4749,15 +4875,26 @@ async function ensureBootFeedReady() {
 
     const startedAt = Date.now();
     let reason = '';
+    let localTry = 0;
     while (!bootGate.released) {
       posts = getDisplayVideos().slice(0, BOOT_CANDIDATE_WINDOW);
       const states = posts.map(bootCardState);
       const ready = states.filter((s) => s === 'ready').length;
       const need = Math.max(1, Math.min(BOOT_READY_POST_COUNT, posts.length));
       setLoadingProgress(50 + (Math.min(ready, need) / need) * 40);
-      if (ready >= need) {
+      const first = states.find((s) => s !== 'settled');
+      if (ready >= need || first === 'ready') {
         reason = `boot-ready media=${ready}/${need}`;
         break;
+      }
+      if (!ready && localTry < 2 && (Date.now() - startedAt >= BOOT_LOCAL_AFTER_MS[localTry] || states.every((s) => s === 'settled'))) {
+        localTry += 1;
+        if (bringLocalPostsFirst(localTry === 2)) {
+          localTry = 2;
+          forceFullFeedRerender();
+        }
+        await sleepMs(50);
+        continue;
       }
       if (posts.length && states.every((s) => s !== 'pending')) {
         reason = `boot-degraded media=${ready}/${need} settled`;
@@ -4902,6 +5039,7 @@ function resolveFxValue(event, imageUrl) {
 
 // חלק יאללה וידאו (videos.js) – בניית קלף HTML לכל וידאו
 function renderVideoCard(video) {
+  completeAuthor(video);
   const article = document.createElement('article');
   article.className = 'videos-feed__card';
   article.setAttribute('role', 'listitem');
@@ -9715,6 +9853,10 @@ async function loadVideos() {
     console.log('[videos] loadVideos: final limited to', sourceEvents.length, { recoverMode });
   }
 
+  // The hidden page of the app has no screen: it only keeps the list up to date.
+  const listOnly = window.__sosBackgroundPage === true;
+  if (listOnly && !sourceEvents?.length) return;
+
   // אם אין פוסטים חדשים ויש כבר תוכן מהמטמון - סיים
   if ((!Array.isArray(sourceEvents) || sourceEvents.length === 0) && state.videos.length > 0) {
     console.log('[videos] loadVideos: no new events, keeping cached content');
@@ -9841,7 +9983,7 @@ async function loadVideos() {
   setLoadingProgress(80);
 
   // Likes/comments/shares hydrate in the background around the visible card and never gate the first render.
-  scheduleEngagementWindow().catch((err) => {
+  if (!listOnly) scheduleEngagementWindow().catch((err) => {
     console.warn('[videos] background engagement hydration failed', err);
   });
 
@@ -9851,7 +9993,7 @@ async function loadVideos() {
   }
 
   // התחלת מנוי חי כדי לקבל התרעות חדשות בזמן אמת
-  setupVideoRealtimeSubscription(videoEvents.map(v => v.id));
+  if (!listOnly) setupVideoRealtimeSubscription(videoEvents.map(v => v.id));
 
   setLoadingProgress(90);
   setLoadingStatus('מכין תצוגה...');
@@ -9932,6 +10074,7 @@ async function loadVideos() {
   } else {
     console.warn('[videos] skip saving empty feed cache after loadVideos');
   }
+  if (listOnly) return;
 
   // הפעלה חמה: פוסטים חדשים מחוממים ברקע ונכנסים לפיד כשהמדיה מוכנה (בלי לחיצת בית) | HYPER CORE TECH
   const warmUi = bootGate.released && state.firstCardRendered;
@@ -11278,7 +11421,12 @@ async function init() {
   }
 
   // טעינת מחיקות לפני הצגת המטמון כדי לסנן פוסטים מחוקים
-  await loadDeletionsFirst();
+  // What this device already knows is applied at once. The network is asked behind it, and removes a shown post when it answers.
+  const deletions = loadDeletionsFirst();
+  if (!loadDeletionsFromCache()) await Promise.race([deletions, sleepMs(1200)]);
+  if (!App.mediaCacheHashSet) {
+    for (let i = 0; i < 16 && !App.mediaCacheHashSet; i += 1) await sleepMs(50);
+  }
   // בית בלי שיחות — מוודאים ש־pause שיחות לא תקוע אחרי רענון | HYPER CORE TECH
   syncFeedWarmupPauseWithChat('boot-init');
 
@@ -11529,6 +11677,19 @@ function noteCurrentPost() {
     feedSeen = feedSeen.filter((x) => x !== id).concat(id).slice(-FEED_SEEN_MAX);
     try { window.localStorage.setItem(FEED_SEEN_KEY, JSON.stringify(feedSeen)); } catch (_) {}
   }, FEED_SEEN_AFTER_MS);
+}
+
+/**
+ * The opening screen: the first post by the usual order did not arrive in time, so a post whose video is already on this
+ * device is put before it. `seenToo`: there is no such post that was not seen yet, so one that was seen is shown.
+ */
+function bringLocalPostsFirst(seenToo) {
+  const here = App.mediaCacheHashSet;
+  if (!here?.size || !loadFeedCache()?.length || (state.feedMode && state.feedMode !== 'all')) return false;
+  const local = getDisplayVideos().filter((v) => v.videoUrl && here.has(videoMediaHash(v)) && (seenToo || !feedOrder.before.has(v.id)));
+  if (!local.length) return false;
+  feedOrder.front = local.slice(0, 2).map((v) => v.id);
+  return true;
 }
 
 /** A new visit to the feed (Home button): what was seen until now goes after what was not. */

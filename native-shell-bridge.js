@@ -96,6 +96,19 @@
     } catch (_) {}
   }
 
+  /** Declined on the ring screen of the phone: close the same call here. The phone already told the caller. */
+  function closeDeclinedCallFromNative(peerPubkey) {
+    const peer = String(peerPubkey || '').toLowerCase();
+    [App.voiceCall, App.videoCall].forEach((call) => {
+      try {
+        const st = call && typeof call.getState === 'function' ? call.getState() : null;
+        if (!st || String(st.currentPeer || '').toLowerCase() !== peer) return;
+        if (!st.isIncoming || st.isCallActive || st.isActive) return;
+        call.end({ remoteDisconnect: true, declined: true, reason: 'decline' });
+      } catch (_) {}
+    });
+  }
+
   function nativeStartCallRingtone() {
     if (!isNativeShell()) return false;
     try {
@@ -445,6 +458,11 @@
 
     // B WEB_ONLY — atomic sync
     if (webOk && nativeEmpty) {
+      // This app version cannot report what it holds. Once it got this account, do not send it again every few seconds.
+      if (!force && App._identityReconcileState === 'IDENTITY_WEB_ONLY' && App._nativeSyncedPubkey === webPub && App._nativeSyncedPrivkey === webPriv) {
+        syncContactsToNative();
+        return { state: 'IDENTITY_WEB_ONLY', syncResult: 'SYNC_IDENTITY_SAME' };
+      }
       logReconcile('IDENTITY_WEB_ONLY');
       App._identityReconcileState = 'IDENTITY_WEB_ONLY';
       let syncResult = 'SYNC_IDENTITY_REJECT_INVALID';
@@ -493,10 +511,20 @@
   }
 
   // חלק קאש אנשי קשר (native-shell-bridge.js) – שם+תמונה להתראות רקע | HYPER CORE TECH
+  const contactsSent = new Map();
   function syncContactsToNative() {
     if (!isNativeShell()) return;
-    const bridge = getBridge();
-    if (!bridge || typeof bridge.cacheContact !== 'function') return;
+    const native = getBridge();
+    if (!native || typeof native.cacheContact !== 'function') return;
+    // Only a contact that is new or changed is sent
+    const bridge = {
+      cacheContact(pk, name, picture) {
+        const now = name + '|' + picture;
+        if (contactsSent.get(pk) === now) return;
+        native.cacheContact(pk, name, picture);
+        contactsSent.set(pk, now);
+      },
+    };
     try {
       const contacts = typeof App.getChatContacts === 'function' ? App.getChatContacts() : [];
       (contacts || []).slice(0, 100).forEach((c) => {
@@ -529,9 +557,19 @@
   }
 
   /** סנכרון peers לחימום P2P ברקע ב-APK | HYPER CORE TECH */
+  /** The app listens for calls and messages while the screen is off, on the same servers this community uses. */
+  function syncRelaysToNative(bridge) {
+    try {
+      if (!bridge || typeof bridge.setRelayUrls !== 'function') return;
+      const urls = (App.relayUrls || []).filter((u) => /^wss:\/\//.test(u));
+      if (urls.length) bridge.setRelayUrls(urls.join(','));
+    } catch (_) {}
+  }
+
   function syncP2pPeersToNative() {
     if (!isNativeShell()) return;
     const bridge = getBridge();
+    syncRelaysToNative(bridge);
     if (!bridge || typeof bridge.syncP2pPeers !== 'function') return;
     try {
       const connected = [];
@@ -805,6 +843,7 @@
     nativeStopCallDialtone,
     nativeCacheIncomingCallOffer,
     nativeGetIncomingCallOffer,
+    closeDeclinedCallFromNative,
     nativeGetIncomingCallRawEvent,
     nativeClearIncomingCallOffer,
     nativeRequestMediaPermissions,

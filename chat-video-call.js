@@ -156,7 +156,8 @@
       video: buildVideoConstraints(videoConstraints)
     };
     try { console.log('CALL_ACCEPT_GUM_GET_START'); } catch (_) {}
-    state.localStream = await navigator.mediaDevices.getUserMedia(constraints);
+    const early = !videoConstraints && window.SosCallColdBoot && typeof window.SosCallColdBoot.takeEarlyMedia === 'function' ? await window.SosCallColdBoot.takeEarlyMedia('video') : null;
+    state.localStream = early || await navigator.mediaDevices.getUserMedia(constraints);
     try { console.log('CALL_ACCEPT_GUM_GET_OK ms=' + gumMs()); } catch (_) {}
     // חלק שיחות וידאו (chat-video-call.js) – שמירת deviceId/facingMode בפועל כדי לשפר החלפת מצלמה במובייל | HYPER CORE TECH
     try {
@@ -194,6 +195,7 @@
     pc.oniceconnectionstatechange = () => {
       if (state.pc !== pc) return;
       const ice = pc.iceConnectionState;
+      try { console.log('CALL_ICE_STATE media=video state=' + ice); } catch (_) {}
       if (ice === 'checking') markCallPerf('ICE_CHECKING');
       if ((ice === 'checking' || ice === 'connected') && !state.isIncoming) {
         let answered = false;
@@ -254,6 +256,8 @@
       }
     }
     const webrtcReady = ice === 'connected' || ice === 'completed' || cs === 'connected';
+    // The other side can only connect with our answer in hand, whatever the servers still have to confirm.
+    if (webrtcReady && state.isIncoming && pc.localDescription && pc.localDescription.type === 'answer') answerReady = true;
     try {
       console.log('CALL_CONNECTED_CHECK reason=' + why
         + ' answerReady=' + (answerReady ? 1 : 0)
@@ -717,13 +721,17 @@
     const peer = String(peerPubkey || '').trim().toLowerCase();
     const createdAt = Number(meta && meta.createdAt) || Number(App.__videoIncomingOfferCreatedAt) || 0;
     let sid = meta && typeof meta.sessionId === 'string' ? meta.sessionId.trim() : '';
-    if (!isSecureVideoSessionId(sid)) {
-      try {
-        const api = App.CallSignalE2ee;
-        const hit = api && typeof api.getCachedSecureOffer === 'function' ? api.getCachedSecureOffer(peer) : null;
-        if (hit && hit.media === 'video' && isSecureVideoSessionId(hit.sessionId)) sid = hit.sessionId;
-      } catch (_e) {}
-    }
+    // The verified offer of this peer brings its own session. An offer kept on the phone may belong to a call
+    // that was cut off, and an answer built from it never connects.
+    try {
+      const api = App.CallSignalE2ee;
+      const hit = api && typeof api.getCachedSecureOffer === 'function' ? api.getCachedSecureOffer(peer) : null;
+      if (hit && hit.media === 'video' && isSecureVideoSessionId(hit.sessionId) && hit.offer && hit.offer.sdp) {
+        if (!offer || offer.sdp !== hit.offer.sdp) console.log('CALL_OFFER_REPLACED_BY_VERIFIED media=video');
+        sid = hit.sessionId;
+        offer = hit.offer;
+      }
+    } catch (_e) {}
     if (!isSecureVideoSessionId(sid) && isSecureVideoSessionId(state.callSessionId)) sid = state.callSessionId;
     if (!isSecureVideoSessionId(sid) && isSecureVideoSessionId(App.__videoIncomingSessionId)) sid = App.__videoIncomingSessionId;
     if (!adoptIncomingVideoSession(peer, sid, createdAt)) {
@@ -799,11 +807,14 @@
       try { console.log('CALL_ANSWER_PUBLISH_OK'); } catch (_) {}
       try { console.log('CALL_ACCEPT_ANSWER_PUBLISH_OK ms=' + flowMs()); } catch (_) {}
     } catch (pubErr) {
-      try { console.log('CALL_SETUP_FAILED_AFTER_ANSWER'); } catch (_) {}
-      try {
-        if (typeof App.markCallSessionTerminal === 'function') App.markCallSessionTerminal(sid, 'setup-failed-after-answer');
-      } catch (_) {}
-      throw pubErr;
+      // The line is up, so the answer did arrive
+      if (!state.isActive) {
+        try { console.log('CALL_SETUP_FAILED_AFTER_ANSWER'); } catch (_) {}
+        try {
+          if (typeof App.markCallSessionTerminal === 'function') App.markCallSessionTerminal(sid, 'setup-failed-after-answer');
+        } catch (_) {}
+        throw pubErr;
+      }
     }
     state.answerPublished = true;
     maybeMarkVideoCallConnected(peer, 'answer-publish-ok');

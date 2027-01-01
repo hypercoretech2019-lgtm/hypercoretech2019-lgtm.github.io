@@ -492,7 +492,8 @@
   }
 
   // חלק שיחות וידאו – עדכון סטטוס
-  function setStatus(text){ if (!dialog) return; const el = dialog.querySelector('.video-call-dialog__label'); if (el) el.textContent = text; }
+  const videoIsConnected = () => { try { return !!App.videoCall?.getState?.()?.isActive; } catch (_) { return false; } };
+  function setStatus(text){ if (!dialog || (text === 'מתחבר...' && videoIsConnected())) return; const el = dialog.querySelector('.video-call-dialog__label'); if (el) el.textContent = text; }
   function showControls(){
     if (!dialog) return;
     // חלק שיחות וידאו (chat-video-call-ui.js) – לאחר התחלה/חיבור מסתירים את כפתור "קבל" כדי למנוע לחיצות כפולות | HYPER CORE TECH
@@ -614,6 +615,7 @@
       if (!offer?.type || !offer?.sdp) return false;
       const p = String(parsed.peer || peerWanted || '').toLowerCase();
       if (peerWanted && p && p !== peerWanted) return false;
+      if (!(typeof parsed.sessionId === 'string' && parsed.sessionId.length >= 32)) return false;
       App.__videoIncomingOffer = { type: offer.type, sdp: offer.sdp };
       App.__videoIncomingPeer = p || peerWanted || App.__videoIncomingPeer;
       if (typeof parsed.sessionId === 'string' && parsed.sessionId.length >= 32) {
@@ -628,8 +630,22 @@
 
   async function hydrateVideoOfferFromNative(peerPubkey, pendingRawEventDetail) {
     const peerWanted = String(peerPubkey || '').toLowerCase();
+    // The verified offer of this person may have arrived while Answer was already running.
+    try {
+      const api = App.CallSignalE2ee;
+      const hit = api && typeof api.getCachedSecureOffer === 'function' ? api.getCachedSecureOffer(peerWanted) : null;
+      if (hit && hit.media === 'video' && hit.offer?.type && hit.offer?.sdp && String(hit.sessionId || '').length >= 32) {
+        App.__videoIncomingOffer = { type: hit.offer.type, sdp: hit.offer.sdp };
+        App.__videoIncomingPeer = peerWanted;
+        App.__videoIncomingSessionId = hit.sessionId;
+        console.log('CALL_HYDRATE_SECURE_VIDEO');
+        return App.__videoIncomingOffer;
+      }
+    } catch (_) {}
     if (App.__videoIncomingOffer?.type && App.__videoIncomingOffer?.sdp) {
-      return App.__videoIncomingOffer;
+      if (String(App.__videoIncomingSessionId || '').length >= 32) return App.__videoIncomingOffer;
+      // Kept on the phone without its session: left over from an earlier call, it can't be answered.
+      App.__videoIncomingOffer = null;
     }
 
     try {
@@ -783,6 +799,9 @@
           await new Promise((r) => setTimeout(r, 100));
         }
         try { console.log('CALL_RING_ACCEPT_OFFER_WAIT ok=' + !!(App.__videoIncomingOffer && App.__videoIncomingOffer.sdp)); } catch (_) {}
+      }
+      if (!(App.__videoIncomingOffer && App.__videoIncomingOffer.sdp)) {
+        try { await hydrateVideoOfferFromNative(peer, null); } catch (_) {}
       }
       const offer = App.__videoIncomingOffer || null;
       if (!offer || !offer.type || !offer.sdp) {
@@ -1119,6 +1138,7 @@
         const offer = typeof offerRaw === 'string' ? JSON.parse(offerRaw) : offerRaw;
         const p = String(parsed.peer || peer || '').toLowerCase();
         if (!offer?.type || !offer?.sdp) return false;
+        if (!(typeof parsed.sessionId === 'string' && parsed.sessionId.length >= 32)) return false;
         App.__videoIncomingOffer = offer;
         App.__videoIncomingPeer = p || peer;
         if (typeof parsed.sessionId === 'string' && parsed.sessionId.length >= 32) {
@@ -1225,7 +1245,7 @@
       const st = App.videoCall?.getState && App.videoCall.getState();
       if (st?.localStream && localVideo) {
         localVideo.srcObject = st.localStream;
-        setLocalOnlyMode(true);
+        if (remoteVideo && remoteVideo.srcObject && st.isActive) showRemoteWhenReady(); else setLocalOnlyMode(true);
         // חלק שיחות וידאו (chat-video-call-ui.js) – בצד היוזם משאירים את ההודעה "מתחיל שיחת וידאו" עד שהצד השני עונה | HYPER CORE TECH
         if (isIncoming) {
           hideIncomingFx();
@@ -1241,6 +1261,10 @@
     hideIncomingFx();
     setStatus(window.SosLang && window.SosLang.lang !== 'he' ? window.SosLang.t('השיחה מחוברת') : 'מחובר');
     showControls();
+    try {
+      const endText = dialog?.querySelector('[data-action="end"] span');
+      if (endText) endText.textContent = 'נתק';
+    } catch (_) {}
     startTimer();
     try {
       const p = String(peer || App.__videoIncomingPeer || '').toLowerCase();
