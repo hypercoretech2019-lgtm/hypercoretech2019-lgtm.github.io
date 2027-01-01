@@ -1,7 +1,7 @@
 globalThis.SOS_GROUP = {
   "name": "The Loop",
   "networkTag": "sos-fc2da1f5cf81b481",
-  "adminPubkey": "23a700fbb59dfdbd554c776b33215f69d95d545731c40112452ad4c811292598",
+  "adminPubkey": "08e4340194707190cdaba5dd2ef979fe410464d10b9e43a49e7c6e15b178ee48",
   "admissionUrl": "",
   "logo": "./group-logo.png"
 };
