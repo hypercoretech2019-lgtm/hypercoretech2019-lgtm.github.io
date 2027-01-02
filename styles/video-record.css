@@ -1900,6 +1900,15 @@ body.video-record-open .videos-feed iframe {
 }
 
 /* חלק קומפוזר – כפתור האשטאגים + הצעות | HYPER CORE TECH */
+.compose-dialog .compose-audience[hidden] {
+  display: none;
+}
+
+.compose-audience {
+  margin-top: 10px;
+}
+
+.compose-audience,
 .compose-topic-row {
   display: flex;
   flex-wrap: wrap;

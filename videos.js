@@ -903,6 +903,25 @@ async function takeFileFromUsers(hash, mimeType, url) {
   return file || null;
 }
 
+/** A file of a post for the members only: brought like any other, encrypted, and opened here in memory. */
+async function takeMembersFile(hash, url, mirrors) {
+  let file = (await App.getCachedMedia?.(hash))?.blob || await takeFileFromUsers(hash, 'image/jpeg', url);
+  for (const from of file ? [] : buildPublicMediaCandidates(String(url || '').split('#')[0], hash, mirrors)) {
+    try {
+      const res = await fetch(from, { mode: 'cors', signal: AbortSignal.timeout(120000) });
+      if (!res.ok) continue;
+      const got = new Blob([await res.arrayBuffer()], { type: 'image/jpeg' });
+      const digest = new Uint8Array(await window.crypto.subtle.digest('SHA-256', await got.arrayBuffer()));
+      if (Array.from(digest).map((b) => b.toString(16).padStart(2, '0')).join('') !== hash) continue;
+      file = got;
+      await App.cacheMedia?.(from, hash, file, file.type, { pinned: true });
+      Promise.resolve(App.registerFileAvailability?.(hash, file, file.type)).catch(() => {});
+      break;
+    } catch (_) {}
+  }
+  return file ? App.MembersPosts.openFile(hash, file) : null;
+}
+
 /** A picture of a post: from this device, from other users, and only then from the server. */
 async function fillFeedImage(img, url) {
   const show = (src) => {
@@ -912,6 +931,11 @@ async function fillFeedImage(img, url) {
   };
   const hash = videoMediaHash({ mirrors: [url] });
   if (!hash) return show(url);
+  if (App.MembersPosts?.isFile(hash)) {
+    const own = await takeMembersFile(hash, url, []).catch(() => null);
+    if (own) show(URL.createObjectURL(own));
+    return;
+  }
   const late = setTimeout(() => show(url), 4000);
   try {
     let file = (await App.getCachedMedia?.(hash))?.blob;
@@ -1415,7 +1439,12 @@ async function processVideoDownloadQueue() {
 
   const runOne = async (item) => {
     const { videoEl, url, hash, mirrors } = item;
-    const loadedFromCache = await tryAttachVideoFromLocalCache(videoEl, hash);
+    const membersOnly = App.MembersPosts?.isFile(hash);
+    if (membersOnly) {
+      const plain = await takeMembersFile(hash, url, mirrors).catch(() => null);
+      if (!plain || !(await playDownloadedFile(videoEl, hash, plain))) videoEl.dispatchEvent(new Event('error'));
+    }
+    const loadedFromCache = membersOnly || await tryAttachVideoFromLocalCache(videoEl, hash);
     if (!loadedFromCache) {
       try {
         // The first two files of a visit come straight from the server; the next ones are loaded ahead, so users come first.
@@ -3037,6 +3066,7 @@ function sanitizeCachedVideo(video) {
   if (video.p2pLive || String(video.id || '').startsWith('p2plive-')) {
     return null;
   }
+  if (video.membersOnly) return null; // kept encrypted by members-posts.js
   const clone = { ...video };
   // Older versions kept the video of a shared link in every post.
   const ownFile = [clone.hash, hashOfUrl(clone.originalVideoUrl) || hashOfUrl(clone.videoUrl)];
@@ -3830,6 +3860,11 @@ function mountFeedAlbum(mediaDiv, urls, seconds) {
 
 // חלק חותם פיד (videos.js) – פותח טקסט מוצפן לפני הניגון, ומשאיר תגיות מדיה אם אין מפתח | HYPER CORE TECH
 async function openFeedEventForVideo(event) {
+  const members = (window.NostrApp || {}).MembersPosts;
+  if (members?.isSealed(event)) {
+    members.take(event).catch(() => {});
+    return null;
+  }
   const seal = (window.NostrApp || {}).feedSeal;
   if (!event || !seal) return event;
   if (typeof seal.isCarrier === 'function' && seal.isCarrier(event)) {
@@ -3903,6 +3938,7 @@ function parseEventToVideoItem(event, currentApp) {
     id: event.id,
     pubkey: event.pubkey,
     groupTag: currentApp?.GroupFeed?.groupOf(event) || undefined,
+    membersOnly: event.membersOnly === true || undefined,
     content: textLines.join(' '),
     youtubeId: null,
     liveUrl: null,
@@ -5973,6 +6009,12 @@ function renderVideoCard(video) {
       chip.textContent = groupName;
       infoDiv.appendChild(chip);
     }
+    if (video.membersOnly) {
+      const chip = document.createElement('span');
+      chip.className = 'sos-group-chip videos-feed__group';
+      chip.innerHTML = '<i class="fa-solid fa-lock" aria-hidden="true"></i> לחברי הקהילה';
+      infoDiv.appendChild(chip);
+    }
     if (video.content) {
       infoDiv.appendChild(contentDiv);
       // בדיקת גלישת טקסט והוספת כפתור "עוד" לפתיחת חלונית טקסט מלאה | HYPER CORE TECH
@@ -6448,6 +6490,8 @@ function preloadNextMedia(video) {
     }
     return;
   }
+
+  if (video.membersOnly) return; // encrypted: the address alone is of no use to the browser
 
   if (video.videoUrl) {
     const link = document.createElement('link');
@@ -7891,7 +7935,7 @@ function getShareSheetPostActions(id) {
     canReport: !isSelf && POST_ID_HEX.test(id),
     canDelete: canViewerDeleteVideoPost(target),
     canEdit: !!isSelf && typeof app.openEditPost === 'function',
-    canPin: app.PinnedPost?.canPin(target) === true,
+    canPin: !target.membersOnly && app.PinnedPost?.canPin(target) === true,
     download: typeof app.downloadChatMedia === 'function' ? getShareSheetDownloadSource(target) : null,
   };
 }
@@ -7947,6 +7991,8 @@ function openVideosShareSheet(eventId) {
         </div>`
     : '';
 
+  // A post for the members does not leave the community: only what its author and the admin do with it is offered.
+  const inside = postActions.target.membersOnly === true;
   const contacts = getShareSheetContacts();
   const sheet = document.createElement('div');
   sheet.id = 'videosShareSheet';
@@ -7978,10 +8024,12 @@ function openVideosShareSheet(eventId) {
         <button type="button" class="videos-share-sheet__icon-btn" data-share-close aria-label="סגור">
           <i class="fa-solid fa-xmark"></i>
         </button>
-        <h3 id="videosShareSheetTitle" class="videos-share-sheet__title">שלח אל</h3>
+        <h3 id="videosShareSheetTitle" class="videos-share-sheet__title">${inside ? 'לחברי הקהילה בלבד' : 'שלח אל'}</h3>
         <span aria-hidden="true"></span>
       </header>
-      <div class="videos-share-sheet__body">
+      <div class="videos-share-sheet__body">${inside ? `
+        <div class="videos-share-sheet__row" aria-label="ניהול פוסט">${manageButtonsHtml}
+        </div>` : `
         <div class="videos-share-sheet__row" aria-label="אנשי קשר">${contactsHtml}</div>
         <div class="videos-share-sheet__divider"></div>
         <div class="videos-share-sheet__row" aria-label="שיתוף">
@@ -8005,7 +8053,7 @@ function openVideosShareSheet(eventId) {
             <span class="videos-share-sheet__action-icon videos-share-sheet__action-icon--more"><i class="fa-solid fa-ellipsis"></i></span>
             <span class="videos-share-sheet__label">עוד</span>
           </button>
-        </div>${manageHtml}
+        </div>${manageHtml}`}
       </div>
     </div>
   `;
@@ -8896,6 +8944,7 @@ try {
   _appFeed.hasFeedPost = (id) => state.videos.some((v) => v?.id === id);
   _appFeed.groupPostsShown = () => state.videos.filter((v) => v?.groupTag).map((v) => ({ id: v.id, pubkey: v.pubkey, tag: v.groupTag, createdAt: getVideoCreatedAt(v) }));
   _appFeed.recheckFeedPosts = purgeSuppressedVideoAuthors;
+  _appFeed.dropFeedPost = purgeDeletedVideo;
   _appFeed.refreshCommentCount = updateVideoCommentButton;
 } catch (_) {}
 
@@ -9606,7 +9655,7 @@ function onFeedCardMountedForEngagement(card) {
 function registerVideoSourceEvent(event) {
   if (!event || !event.id) return;
   const app = window.NostrApp;
-  if (!app) return;
+  if (!app || app.MembersPosts?.isSealed(event)) return;
   if (app.deletedEventIds instanceof Set && app.deletedEventIds.has(event.id)) {
     try { console.log('[DELETE-LIFECYCLE] FILTER_BLOCK', { id: event.id, source: 'registerVideoSourceEvent' }); } catch (_) {}
     return;

@@ -184,6 +184,7 @@
     App.commentsByParent.forEach((map, parentId) => {
       if (!parentId || !(map instanceof Map)) return;
       const arr = Array.from(map.values())
+        .filter((c) => !c?.membersOnly) // kept encrypted by members-posts.js
         .sort((a, b) => (a.created_at || 0) - (b.created_at || 0)); // חלק תגובות – אין חיתוך היסטוריה, שומרים הכול לפי זמן
       payload.commentsByParent[parentId] = arr;
     });
@@ -2201,7 +2202,7 @@
 
   function handleNotificationForComment(event, parentId) {
     // חלק התרעות (feed.js) – יוצר התרעה כאשר משתמש אחר מגיב לפוסט שלנו
-    const snippet = typeof event.content === 'string'
+    const snippet = typeof event.content === 'string' && !event.membersOnly
       ? event.content.replace(/\s+/g, ' ').trim().slice(0, 140)
       : '';
     attemptNotification(event, parentId, 'comment', snippet, event?.pubkey, true);
@@ -3413,6 +3414,10 @@
     if (!event || !parentId) {
       return;
     }
+    if (App.MembersPosts?.isSealed(event)) {
+      App.MembersPosts.take(event).catch(() => {}); // comes back here opened, if this account may read it
+      return;
+    }
     if (App.GroupFeed?.countComment(event, parentId)) return; // of another group: only the number is shown
     if (!opts || opts.opened !== true) {
       if (App.feedSeal && typeof App.feedSeal.presentComment === 'function') {
@@ -4314,16 +4319,18 @@
 
     const now = Math.floor(Date.now() / 1000);
     const wireContent = content;
+    // A comment on a post for the members is for the members too.
+    const sealed = App.MembersPosts?.has(parentId) ? await App.MembersPosts.seal({ content, tags: [] }, parentId) : null;
     const draft = {
       kind: 1,
       pubkey: App.publicKey,
       created_at: now,
-      tags: [
+      tags: sealed ? sealed.tags : [
         ['e', parentId, App.relayUrls?.[0] || '', 'root'],
         ['e', parentId, App.relayUrls?.[0] || '', 'reply'],
         ['t', resolveFeedNetworkTag(App._interactionCommunitySnapshot && App._interactionCommunitySnapshot.networkTag)],
       ],
-      content: wireContent,
+      content: sealed ? sealed.content : wireContent,
     };
     const event = draft.kind === 5 ? await Promise.resolve(App.SosCryptoSigner.signDelete(draft)) : await Promise.resolve(App.SosCryptoSigner.signFeedEvent(draft));
     await App.pool.publish(App.relayUrls, event);
@@ -5241,7 +5248,7 @@ async function loadFeed() {
 
   /** The signed target event (Admin 2FA binds post vs comment from it); fetched from the relays when only its id is known. */
   async function resolveSignedTarget(eventId) {
-    const local = resolveTargetEvent(eventId);
+    const local = App.MembersPosts?.raw(eventId) || resolveTargetEvent(eventId);
     if (isSignedEvent(local)) return local;
     const found = (await queryRelayEvents({ ids: [eventId] }, 5000)).find((e) => e && e.id === eventId && e.kind === 1);
     return isSignedEvent(found) ? found : local;
@@ -5480,7 +5487,7 @@ async function loadFeed() {
         }
       }
       const text = lines.filter((l) => l && l !== media).join('\n');
-      App.setComposeDraft(text, media, eventId);
+      App.setComposeDraft(text, media, eventId, ev.membersOnly === true);
     } catch (err) {
       console.warn('openEditPost failed', err);
     }
