@@ -72,6 +72,10 @@
 
   App.composeState = state;
 
+  /** A post for the members of the community: the file is encrypted before it leaves the device. */
+  let sealing = false; // decided when the file starts to be prepared, whatever happens on the screen meanwhile
+  const upload = (blob, opts) => (sealing ? App.MembersPosts.uploadFile(blob, opts) : App.uploadToBlossom(blob, opts));
+
   function setStatus(message, type = 'info') {
     if (!elements.status) return;
     elements.status.textContent = message;
@@ -439,7 +443,9 @@
     const original = state.editingOriginalId && App.postsById && App.postsById.get ? App.postsById.get(state.editingOriginalId) : null;
     const own = original ? Check.mediaLinks(original.content) : [];
     if (Check.hasLink(text.split('\n').filter((line) => !own.includes(line.trim())).join('\n'))) return Check.NO_LINKS_MESSAGE;
-    if (!own.length || !Check.mediaLinks(text).length) return '';
+    // The encrypted file of a post for the members was checked when it was first published.
+    const M = App.MembersPosts;
+    if (!own.length || !Check.mediaLinks(text).some((l) => !(state.membersOnly && M?.isFile(M.hashOf(l))))) return '';
     setStatus(Check.CHECKING_MESSAGE);
     const verdict = await Check.checkText(text);
     return verdict.ok ? '' : Check.messageFor(verdict, true);
@@ -648,6 +654,7 @@
   // חלק מדיה (compose.js) – דחיסה+העלאה לפני כל פרסום (וידאו + תמונות) — קריטי שלא ידלגו | HYPER CORE TECH
   async function ensureVideoReadyForPublish(onProgress) {
     if (!state.media) return state.media;
+    sealing = state.membersOnly === true;
 
     // חלק תמונות (compose.js) – העלאת תמונה דחוסה (WebP/JPG) ל-Blossom לשמירת איכות מלאה עם fallback ל-inline | HYPER CORE TECH
     if (state.media.type === 'image' && state.media.pendingImageUpload && state.media.imageBlob) {
@@ -661,7 +668,7 @@
       let uploadedUrl = '';
       if (typeof App.uploadToBlossom === 'function') {
         try {
-          uploadedUrl = await App.uploadToBlossom(state.media.imageBlob);
+          uploadedUrl = await upload(state.media.imageBlob);
         } catch (err) {
           console.warn('[COMPOSE] Image Blossom upload failed, falling back to inline data URL:', err?.message || err);
         }
@@ -700,7 +707,7 @@
       if (allUploaded) {
         for (let i = 0; i < blobs.length; i += 1) {
           try {
-            const url = await App.uploadToBlossom(blobs[i]);
+            const url = await upload(blobs[i]);
             if (url) uploadedUrls.push(url);
             else { allUploaded = false; break; }
           } catch (_) {
@@ -799,6 +806,7 @@
         throw new Error('העלאה נכשלה');
       }
     } catch (uploadErr) {
+      if (sealing) throw uploadErr; // a whole video does not fit inside the post
       console.warn('[COMPOSE] Blossom upload failed, falling back to data URL', uploadErr);
       uploadedUrl = await new Promise((resolve, reject) => {
         const reader = new FileReader();
@@ -820,7 +828,7 @@
 
     state.media.url = uploadedUrl;
     state.media.dataUrl = uploadedUrl;
-    state.media.hash = result.hash;
+    state.media.hash = sealing ? App.MembersPosts.hashOf(uploadedUrl) : result.hash;
     state.media.size = result.size;
     state.media.mimeType = result.type || 'video/mp4';
     state.media.pendingProcessing = false;
@@ -828,7 +836,8 @@
     state.media.compressionRatio = result.compressionRatio || null;
     delete state.media.originalFile;
 
-    if (typeof App.registerFileAvailability === 'function' && result.hash && result.blob) {
+    // The open file of a post for the members is not shared; uploadFile already shared the encrypted one.
+    if (!sealing && typeof App.registerFileAvailability === 'function' && result.hash && result.blob) {
       try {
         await App.registerFileAvailability(result.hash, result.blob, result.type || 'video/mp4');
         console.log('[COMPOSE] וידאו נרשם ב-P2P:', result.hash);
@@ -867,7 +876,7 @@
     try {
       // ניסיון העלאה דרך uploadToBlossom אם קיים
       if (typeof App.uploadToBlossom === 'function') {
-        const url = await App.uploadToBlossom(blob, { onPercent });
+        const url = await upload(blob, { onPercent });
         return { url, hash };
       }
 
@@ -1298,6 +1307,7 @@
       }
     } catch (_) {}
 
+    App.MembersPosts?.syncChoice();
     elements.modal.style.display = 'flex';
     elements.modal.classList.add('is-visible');
     elements.modal.setAttribute('aria-hidden', 'false');
@@ -1388,6 +1398,7 @@
     resetStatus();
     // חלק קומפוזר – איפוס מצב עריכה
     state.editingOriginalId = null;
+    state.membersOnly = false;
     state.composeMode = 'text';
     state.captionTrack = null;
     state.captionSourceTrack = null;
@@ -1768,7 +1779,7 @@
     }
   }
 
-  function setComposeDraft(text, mediaDataUrl, originalId = null) {
+  function setComposeDraft(text, mediaDataUrl, originalId = null, membersOnly = false) {
     // חלק קומפוזר – טוען טיוטה מוכנה (לעריכה או לשחזור), כולל מדיה
     try {
       if (elements.textarea) {
@@ -1803,6 +1814,8 @@
       state.editingOriginalId = originalId || null;
       state.composeMode = state.media ? 'upload' : 'text';
       openCompose({ step: 'editor', keepDraft: true, keepTerms: false });
+      state.membersOnly = membersOnly; // an edited post stays for whom it was
+      App.MembersPosts?.syncChoice();
       showComposeStep('editor');
     } catch (err) {
       console.warn('Failed setting compose draft', err);
@@ -1842,6 +1855,12 @@
         stopAnim();
         return;
       }
+      if (state.membersOnly && !App.MembersPosts?.canWrite()) {
+        fail('אי אפשר לפרסם כרגע לחברי הקהילה בלבד. נסו שוב בעוד רגע.');
+        stopAnim();
+        return;
+      }
+      const membersOnly = state.membersOnly === true;
       resetStatus();
       const blocker = await contentBlocker();
       if (blocker) {
@@ -1871,6 +1890,13 @@
 
       const payload = getComposePayload();
       if (!payload) {
+        stopAnim();
+        return;
+      }
+
+      // The choice was changed after the file was uploaded for the other one (a second try after a failure).
+      if (App.MembersPosts && !App.MembersPosts.fits(payload, membersOnly)) {
+        fail('הקובץ הוכן לבחירה אחרת. בחרו את התמונה או הסרטון שוב.');
         stopAnim();
         return;
       }
@@ -1906,6 +1932,7 @@
         tags,
         content: String(payload.content || '').trim(),
       };
+      if (membersOnly) Object.assign(event, await app.MembersPosts.seal(event));
 
       setStatus('מפרסם...');
       const signed = await Promise.resolve(app.SosCryptoSigner.signFeedEvent(event));
@@ -1914,8 +1941,14 @@
       // עדכון UI
       setStatus('פורסם בהצלחה');
       // חלק עדכון בזמן אמת (compose.js) – קריאה לעדכון הפיד הראשי והפיד הווידאו מיד אחרי פרסום | HYPER CORE TECH
-      try { if (typeof app.onPostPublished === 'function') app.onPostPublished(signed); } catch (_) {}
-      try { if (typeof app.onVideoPostPublished === 'function') app.onVideoPostPublished(signed); } catch (_) {}
+      if (membersOnly) {
+        const view = await app.MembersPosts.open(signed);
+        app.onVideoPostPublished?.(view);
+        app.MembersPosts.take(signed).catch(() => {});
+      } else {
+        try { if (typeof app.onPostPublished === 'function') app.onPostPublished(signed); } catch (_) {}
+        try { if (typeof app.onVideoPostPublished === 'function') app.onVideoPostPublished(signed); } catch (_) {}
+      }
       // אחרי פרסום — חזרה מפורשת ל-chooser לפני הסגירה | HYPER CORE TECH
       state.editingOriginalId = null;
       state.composeMode = 'text';
@@ -1926,7 +1959,7 @@
       stopAnim();
     } catch (err) {
       console.error('Failed to publish post', err);
-      fail('שגיאה בפרסום. נסו שוב.');
+      fail(err?.code === 'TOO_LARGE' ? 'הפוסט גדול מדי. נסו תמונה אחת או טקסט קצר יותר.' : 'שגיאה בפרסום. נסו שוב.');
       stopAnim();
     }
   }

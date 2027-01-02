@@ -161,6 +161,9 @@
       try { window.localStorage.removeItem('sos_chat_presence_' + pk); } catch (_e2) {}
       try { window.localStorage.removeItem('sos_chat_consent_v1_' + pk); } catch (_e6) {}
       try { window.localStorage.removeItem('nostr_profile_' + pk); } catch (_e3) {}
+      try {
+        Object.keys(window.localStorage).filter((k) => /^sos_members_(v1|sent_v1):/.test(k) && k.endsWith(':' + pk)).forEach((k) => window.localStorage.removeItem(k));
+      } catch (_e7) {}
     }
     try {
       if (typeof App.clearChatRuntimeIdentity === 'function') {

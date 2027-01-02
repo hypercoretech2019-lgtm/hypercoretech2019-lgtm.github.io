@@ -555,6 +555,7 @@
 
   // חלק פרסום – הודעות סטטוס ללובי Nostr
   async function publishStatus(type, extra = {}) {
+    if (!App.publicKey || App.SessionAuthority?.isSessionValid?.() === false) return; // the sign-in of this page is not finished yet
     if (!App.pool || typeof App.SosCryptoSigner?.signGameEvent !== 'function' || !App.SosCryptoSigner?.hasIdentityKey()) return;
     const relays = Array.isArray(App.relayUrls) ? App.relayUrls.filter(Boolean) : [];
     if (relays.length === 0) return;

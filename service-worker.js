@@ -2,7 +2,7 @@
 (function initServiceWorker(self) {
   
   // חלק הגדרות Cache (service-worker.js) – שמות ורשימת קבצים לשמירה | HYPER CORE TECH
-  const CACHE_NAME = 'sos-cache-v20270101feed55'; // Files reach the closed app straight from the person
+  const CACHE_NAME = 'sos-cache-v20270102feed57'; // Files reach the closed app straight from the person
   const PRECACHE_URLS = [
     './',
     './videos.html',
@@ -20,6 +20,7 @@
     './videos.js',
     './feed.js',
     './feed-seal.js',
+    './members-posts.js',
     './app.js',
     './chat-ui.js',
     './chat-state.js',

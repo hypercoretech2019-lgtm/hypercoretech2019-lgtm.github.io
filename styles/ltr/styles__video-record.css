@@ -1666,6 +1666,13 @@ body.video-record-open .videos-feed iframe {
 .vr-text-layer[data-bg="1"] .vr-text-ink {
   background: rgba(0, 0, 0, 0.78);
 }
+.compose-dialog .compose-audience[hidden] {
+  display: none;
+}
+.compose-audience {
+  margin-top: 10px;
+}
+.compose-audience,
 .compose-topic-row {
   display: flex;
   flex-wrap: wrap;

@@ -108,6 +108,31 @@
     return Date.now() - (wakes[k] || 0) < WAKES_KEEP_MS && Date.now() - (wakeFailedAt.get(k) || 0) > WAKE_AGAIN_MS;
   }
 
+  // Contacts who did not answer the link that the page opens by itself. They are asked once instead of again and again,
+  // and not at all after days of silence. Any sign of life, or opening the conversation, brings everything back.
+  const QUIET_KEY = 'sos_chat_quiet_v1';
+  const QUIET_VISITS = 5;
+  const QUIET_MS = 3 * 86400000;
+  const QUIET_KEEP_MS = 30 * 86400000;
+  let quiet = {};
+  try { quiet = JSON.parse(localStorage.getItem(QUIET_KEY) || '{}') || {}; } catch (_) { quiet = {}; }
+  function saveQuiet() {
+    quiet = Object.fromEntries(Object.entries(quiet).filter(([, q]) => q && Date.now() - q.since < QUIET_KEEP_MS).slice(-300));
+    try { localStorage.setItem(QUIET_KEY, JSON.stringify(quiet)); } catch (_) {}
+  }
+  function heard(k) {
+    const s = peers.get(k);
+    if (s) s.auto = false;
+    if (!quiet[k]) return;
+    delete quiet[k];
+    saveQuiet();
+  }
+  /** `lastAt`: seconds, the last message with this person. */
+  function longQuiet(peer, lastAt) {
+    const q = quiet[String(peer || '').toLowerCase()];
+    return !!q && q.n >= QUIET_VISITS && Date.now() - q.since > QUIET_MS && Date.now() - (Number(lastAt) || 0) * 1000 > QUIET_MS;
+  }
+
   /** True when a person is using this page and the link was not moved to another page since they last touched it. */
   function pageInUse(k) {
     if (HIDDEN_PAGE || window.__sosP2pHeadless || document.visibilityState !== 'visible') return false;
@@ -377,7 +402,7 @@
     k=k.toLowerCase(); const s=ensPS(k); s.dc=dc;
     try { dc.binaryType = 'arraybuffer'; } catch (_) {}
     dc.onopen=()=>{
-      if(s.dc!==dc) return; s.status='connected'; s.reconnN=0; s.offerRetryN=0; s.movedAt=0; s.needN=0; s.openAt=Date.now();
+      if(s.dc!==dc) return; s.status='connected'; s.reconnN=0; s.offerRetryN=0; s.movedAt=0; s.needN=0; s.openAt=Date.now(); heard(k);
       if(s.needT){clearTimeout(s.needT);s.needT=null;}
       if(s.offerRetryT){clearTimeout(s.offerRetryT);s.offerRetryT=null;}
       clearPhaseTimer(s);
@@ -624,7 +649,7 @@
     if (s.needT) clearTimeout(s.needT);
     s.needT = setTimeout(() => {
       s.needT = null;
-      if (s.status !== 'waiting' || !pageInUse(k) || ++s.needN > NEED_OFFER_RETRIES) return;
+      if (s.status !== 'waiting' || !pageInUse(k) || ++s.needN > (s.auto ? 0 : NEED_OFFER_RETRIES)) return;
       requestOfferFromInitiator(k);
     }, NEED_OFFER_RETRY_MS);
   }
@@ -670,7 +695,8 @@
     enqueueConnect(k, true);
   }
 
-  async function connect(peer) {
+  /** `opts.auto`: the page opens the link by itself and nobody waits for it. */
+  async function connect(peer, opts) {
     if (!isValidPeerKey(peer)) return;
     const k = peer.toLowerCase();
     if (!App.publicKey || !canSignal(k)) return;
@@ -680,6 +706,13 @@
     init();
     const ex = getPS(k);
     if (ex && ex.status === 'connected' && ex.dc && ex.dc.readyState === 'open') return;
+    const auto = !!(opts && opts.auto === true);
+    // An attempt that somebody waits for stays as it is.
+    if (!auto || !ex || (ex.status !== 'waiting' && ex.status !== 'connecting')) ensPS(k).auto = auto && !!quiet[k];
+    if (auto) {
+      quiet[k] = { n: ((quiet[k] && quiet[k].n) || 0) + 1, since: (quiet[k] && quiet[k].since) || Date.now() };
+      saveQuiet();
+    }
     if (!amInitiator(k)) {
       const s = ensPS(k);
       if (s.offerRetryT) { clearTimeout(s.offerRetryT); s.offerRetryT = null; }
@@ -770,8 +803,8 @@
       s.offerRetryT = null;
       if (s.status === 'connected' || s.gotAnswer) return;
       s.offerRetryN++;
-      if (s.offerRetryN >= MAX_OFFER_RETRY) {
-        console.warn(`[DC] ❌ gave up on ${k.slice(0, 8)} after ${MAX_OFFER_RETRY} retries`);
+      if (s.offerRetryN >= (s.auto ? 1 : MAX_OFFER_RETRY)) {
+        console.warn(`[DC] ❌ gave up on ${k.slice(0, 8)} after ${s.offerRetryN} retries`);
         s.status = 'idle';
         failPeer(k, null, 'offer_retries_exhausted');
         return;
@@ -1004,6 +1037,7 @@
     }
     lastSigAt = Date.now();
     { const e = ev(peer); e.lastPeerRxAt = Date.now(); e.peerSignalSeen = true; }
+    heard(peer);
     console.log(`[P2P-SIG] RX type=${type} peer=${peer.slice(0, 8)} transport=NOSTR`);
     sigTrace('SIG_DISPATCHED', 'type=' + type + ' peer=' + peer.slice(0, 8));
     if (type === 'dc-need-offer') {
@@ -1540,7 +1574,7 @@
     return { active: !!sigSub, local: String(localEndpointPub() || '').slice(0, 8) };
   }
 
-  App.dataChannel={ pageId: PAGE_ID, remotePageId: (p) => (getPS(String(p || '')) || {}).remotePid || '', connect, forceConnect, drop, rest, mayWake, ingestRelaySignal: (e) => handleSig(e, true), send, sendJson, isConnected:isConn, isHealthy, getDiagnostics, waitForOpen, getStatus:status, init:lazyInit, resumeStandby, getChatPC, getChatDC, subscribeIncomingMessages, ingestSignal: ingestLocalSignal, amInitiator, ensureSignalSubscription, _peers:peers, verifyIncomingRelayEvent: verifyIncomingP2pRelayEvent };
+  App.dataChannel={ pageId: PAGE_ID, remotePageId: (p) => (getPS(String(p || '')) || {}).remotePid || '', connect, forceConnect, drop, rest, mayWake, longQuiet, ingestRelaySignal: (e) => handleSig(e, true), send, sendJson, isConnected:isConn, isHealthy, getDiagnostics, waitForOpen, getStatus:status, init:lazyInit, resumeStandby, getChatPC, getChatDC, subscribeIncomingMessages, ingestSignal: ingestLocalSignal, amInitiator, ensureSignalSubscription, _peers:peers, verifyIncomingRelayEvent: verifyIncomingP2pRelayEvent };
   hookMeshReceiver();
 
   // חלק lazy trigger (chat-p2p-datachannel.js) – אתחול כשפותחים צ'אט / headless | HYPER CORE TECH

@@ -206,6 +206,8 @@
     });
 
     const type = blob.type || 'application/octet-stream';
+    // `sameFile` (an encrypted file): only an address of exactly these bytes will do, from a server that lets a page read it.
+    if (options.sameFile) servers.sort((a, b) => /primal\.net/.test(a.url) - /primal\.net/.test(b.url));
     for (const s of servers) {
       // The usual address first. The others only for a server that does not know it; one that refuses the file is not
       // sent the whole file again.
@@ -215,7 +217,7 @@
         const r = await sendFile(url, method, blob, { 'Content-Type': type, Accept: 'application/json', Authorization: header }, options.onPercent);
         if (r.ok) {
           const resultUrl = r.data?.url || r.data?.data?.url || r.data?.nip94_event?.tags?.find(t => t[0] === 'url')?.[1];
-          if (resultUrl && isSafeBlossomResultUrl(resultUrl)) {
+          if (resultUrl && isSafeBlossomResultUrl(resultUrl) && !(options.sameFile && !resultUrl.toLowerCase().includes(options.sameFile))) {
             console.log('[BLOSSOM] Success! URL:', diagUrl(resultUrl));
             return fixUrl(resultUrl);
           }

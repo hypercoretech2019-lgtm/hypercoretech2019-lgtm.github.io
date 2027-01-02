@@ -1232,6 +1232,7 @@
     } catch (_e) {
       events = [];
     }
+    if (App.MembersPosts) events = await App.MembersPosts.openAll(events);
     if (selectedMember !== pk || !document.getElementById('sosGapUserContent')) return;
     const deleted = App.deletedEventIds instanceof Set ? App.deletedEventIds : new Set();
     const seen = new Set();

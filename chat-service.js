@@ -2916,9 +2916,9 @@
           const pk = contacts[i]?.pubkey;
           if (!pk || pk.length !== 64) continue;
           const alreadyConnected = typeof App.dataChannel.isConnected === 'function' && App.dataChannel.isConnected(pk);
-          if (alreadyConnected) continue;
+          if (alreadyConnected || App.dataChannel.longQuiet?.(pk, contacts[i].lastTimestamp)) continue;
           App.dataChannel.init?.();
-          App.dataChannel.connect(pk);
+          App.dataChannel.connect(pk, { auto: true });
           connected++;
         }
         if (connected > 0) {

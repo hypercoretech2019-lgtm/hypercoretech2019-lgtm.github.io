@@ -61,6 +61,9 @@
     return !!(event && event.kind === 1 && hasTag(event, 't', SEAL_TAG));
   }
 
+  /** Opened only by members-posts.js. */
+  const isForMembers = (event) => String(event.content || '').indexOf('enc.mem.v1.') === 0;
+
   function isSealed(content) {
     return typeof content === 'string' && content.indexOf(PREFIX) === 0;
   }
@@ -439,7 +442,7 @@
   }
 
   async function presentComment(event) {
-    if (!event || isCarrier(event)) return null;
+    if (!event || isCarrier(event) || isForMembers(event)) return null;
     if (!hasTag(event, 't', network())) return null;
     if (!isSealed(event.content)) return event;
     let opened = await openJson(event.content);
@@ -453,7 +456,7 @@
   }
 
   async function presentPost(event) {
-    if (!event) return null;
+    if (!event || isForMembers(event)) return null;
     if (isCarrier(event)) {
       await ingestCarrier(event);
       return null;

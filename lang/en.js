@@ -1,5 +1,12 @@
 /* English interface. Key: the Hebrew text in the code; {0} is a value; {0#day|days} chooses by the number; {0~} starts with a small letter. */
 SosLangDict({
+"לכולם":"Everyone",
+"לחברי הקהילה":"Community members",
+"לחברי הקהילה בלבד":"Community members only",
+"מי רואה את הפוסט":"Who sees the post",
+"אי אפשר לפרסם כרגע לחברי הקהילה בלבד. נסו שוב בעוד רגע.":"Publishing to community members only is not possible right now. Try again in a moment.",
+"הקובץ הוכן לבחירה אחרת. בחרו את התמונה או הסרטון שוב.":"The file was prepared for the other choice. Choose the picture or video again.",
+"הפוסט גדול מדי. נסו תמונה אחת או טקסט קצר יותר.":"The post is too large. Try one picture or a shorter text.",
 "החלפת מפתח מנהל לקהילה קיימת":"Replace the admin key of an existing community",
 "החלפת מפתח המנהל":"Replace the admin key",
 "החלפת המפתח":"Replace the key",
