@@ -67,7 +67,7 @@
   /** What the site itself says it is. null: not a community, or the site did not answer. */
   async function siteOf(url) {
     const have = verified.get(url);
-    if (have && (have.group || Date.now() - have.at < 60000)) return have.group;
+    if (have && Date.now() - have.at < (have.group ? 600000 : 60000)) return have.group;
     const text = await fetch(url + 'group-config.js', { cache: 'no-store', credentials: 'omit' }).then((r) => (r.ok ? r.text() : '')).catch(() => '');
     let g = null;
     try {
@@ -80,7 +80,6 @@
 
   async function joinRows(items, rows) {
     const out = [];
-    const changed = new Map(); // community -> the keys that say they replaced its admin key
     const known = new Set(Array.from(rows.values()).filter((x) => x.group).map((x) => x.group.networkTag));
     const listed = new Map(App.GroupDirectory.all().map((g) => [g.networkTag, g]));
     const asked = new Map();
@@ -95,18 +94,13 @@
           known.add(g.networkTag);
           out.push({ requestId: body.requestId, from, createdAt, direct: true, status: 'PENDING', name: have.name, category: have.category, group: { name: have.name, url: have.url, adminPubkey: from, networkTag: g.networkTag } });
         }
-        if (have.admin !== from) changed.set(g.networkTag, { have, keys: ((changed.get(g.networkTag) || {}).keys || new Set()).add(from) });
         return;
       }
       // By sender too: someone who claims the address of another community never replaces its real request.
       const key = from + g.networkTag;
       asked.set(key, { from, createdAt: (asked.get(key) || { createdAt }).createdAt, body });
     });
-    // The site at the address we already know decides which key manages the community, not the message.
-    for (const { have, keys } of Array.from(changed.values()).slice(-VERIFY_MAX)) {
-      const g = await siteOf(new URL('.', have.url).href);
-      if (g && g.networkTag === have.networkTag && g.adminPubkey !== have.admin && keys.has(g.adminPubkey)) await App.GroupDirectory.update(have.id, { admin: g.adminPubkey });
-    }
+    await followAdminKeys().catch(() => {});
     const list = Array.from(asked.values()).slice(-VERIFY_MAX);
     await Promise.all(list.map(async ({ from, createdAt, body }) => {
       const g = await siteOf(body.group.url);
@@ -118,6 +112,22 @@
       });
     }));
     return out;
+  }
+
+  /**
+   * A community that replaced its admin key: its own site, at the address in the index, says which key manages it.
+   * Only when the index can be written. With many communities, some of them every time.
+   */
+  async function followAdminKeys() {
+    const C = App.Admin2faClient;
+    if (!isMainAdmin() || (C && C.required() && !C.isActive())) return;
+    const list = App.GroupDirectory.all().filter((g) => g.on && g.url && g.networkTag && g.admin);
+    const some = list.map((g) => [Math.random(), g]).sort((a, b) => a[0] - b[0]).slice(0, VERIFY_MAX).map((x) => x[1]);
+    const sites = await Promise.all(some.map((have) => siteOf(new URL('.', have.url).href)));
+    for (let i = 0; i < some.length; i += 1) {
+      const g = sites[i];
+      if (g && g.networkTag === some[i].networkTag && g.adminPubkey !== some[i].admin) await App.GroupDirectory.update(some[i].id, { admin: g.adminPubkey });
+    }
   }
 
   /** Every request visible to this key, newest first. For a requester: only their own. */

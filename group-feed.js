@@ -58,7 +58,7 @@
 
   const controls = new Map(); // networkTag -> { at, state }
   const members = new Map(); // networkTag|pubkey -> { at, status }
-  const reads = { at: 0, wholeAt: 0, tags: [] };
+  const reads = { at: 0, wholeAt: 0, tags: [], admins: {} };
   const keyOf = (tag, pk) => tag + '|' + pk;
 
   /** Same rules as at the author's own group. Not known = not shown. */
@@ -337,7 +337,13 @@
       const startedAt = Date.now();
       const shown = App.groupPostsShown();
       const again = shown.length > 0 && Date.now() - reads.wholeAt < WHOLE_READ_MS;
-      const known = again ? tags.filter((t) => reads.tags.indexOf(t) !== -1) : [];
+      // A community whose admin key was replaced is read again: what the new admin published before this site knew
+      // about it was not shown, and nobody would ask for it again.
+      const sameAdmin = (t) => {
+        const before = (reads.admins || {})[t] || ((controls.get(t) || {}).state || {}).rootAdminPubkey;
+        return !before || before === groups().get(t).admin;
+      };
+      const known = again ? tags.filter((t) => reads.tags.indexOf(t) !== -1 && sameAdmin(t)) : [];
       const isNew = tags.filter((t) => known.indexOf(t) === -1);
       let ok = true;
       if (known.length) {
@@ -361,6 +367,7 @@
       if (ok) {
         reads.at = startedAt;
         reads.tags = tags;
+        reads.admins = Object.fromEntries(tags.map((t) => [t, (groups().get(t) || {}).admin]));
         save();
       }
     }
