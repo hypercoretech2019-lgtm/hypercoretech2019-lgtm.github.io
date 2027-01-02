@@ -53,6 +53,23 @@
     },
   };
 
+  /**
+   * Posts that can never be accepted (too long for the rules, and the like). Public servers send them again on every
+   * visit; they were checked once, so they are skipped quietly. A real post never matches a refused one: the mark holds
+   * the signature and the sizes, and not only the id.
+   */
+  const REFUSED_KEY = 'sos_refused_events_v1';
+  const REFUSED_MAX = 300;
+  let refused = new Set();
+  try { refused = new Set(JSON.parse(localStorage.getItem(REFUSED_KEY) || '[]')); } catch (_) {}
+  function markOf(ev) {
+    return [ev.id, ev.sig.slice(0, 16), ev.kind, ev.created_at, ev.content.length, JSON.stringify(ev.tags).length].join('.');
+  }
+  function refuse(ev) {
+    refused.add(markOf(ev));
+    try { localStorage.setItem(REFUSED_KEY, JSON.stringify(Array.from(refused).slice(-REFUSED_MAX))); } catch (_) {}
+  }
+
   function isDeletedId(id) {
     return !!(id && App.deletedEventIds instanceof Set && App.deletedEventIds.has(id));
   }
@@ -139,6 +156,7 @@
       const Integrity = window.NostrEventIntegrity;
       if (Integrity && typeof Integrity.enqueueStrictVerify === 'function') {
         return Integrity.enqueueStrictVerify(event, { priority: 'normal' }).then((r) => {
+          if (r && r.ok !== true && r.reason === 'MALFORMED_EVENT' && r.via === 'precheck') refuse(event);
           if (!r || r.ok !== true || !r.snapshot) return null;
           return r.snapshot;
         });
@@ -183,12 +201,14 @@
       return false;
     }
 
+    if (refused.size && refused.has(markOf(event))) return false;
+
     state.stats.ingested++;
 
     const verified = await verifyEventSafeAsync(event);
     if (!verified) {
       state.stats.invalid++;
-      log('warn', '❌ invalid event signature', { id: event.id?.slice?.(0, 12), kind: event.kind });
+      log('warn', '❌ invalid event signature', { id: event.id?.slice?.(0, 12), kind: event.kind, chars: event.content.length, tags: event.tags.length });
       return false;
     }
 

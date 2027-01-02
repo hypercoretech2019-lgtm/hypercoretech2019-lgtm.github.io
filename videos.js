@@ -1045,6 +1045,36 @@ function noteMissing(url) {
   missesInRow.set(host, (missesInRow.get(host) || 0) + 1);
 }
 
+/**
+ * Old posts whose file is not found in one server while the others do not answer at all: nobody can say for sure that
+ * it is gone, so it was looked for on every visit. After two visits it rests for a day.
+ */
+const GONE_KEY = 'videos_media_rest_v1';
+const GONE_MIN_AGE_SEC = 14 * 24 * 60 * 60; // a new post may still be only with its author
+const GONE_REST_MS = 24 * 60 * 60 * 1000;
+const GONE_VISIT_MS = 30 * 60 * 1000;
+let restingMedia = {};
+try { restingMedia = JSON.parse(window.localStorage.getItem(GONE_KEY) || '{}') || {}; } catch (_) { restingMedia = {}; }
+function saveRestingMedia() {
+  try { window.localStorage.setItem(GONE_KEY, JSON.stringify(Object.fromEntries(Object.entries(restingMedia).slice(-300)))); } catch (_) {}
+}
+function isMediaResting(id) {
+  return !!(id && restingMedia[id] && restingMedia[id].until > Date.now());
+}
+function noteMediaNotFound(id) {
+  const video = id && Array.isArray(state.videos) ? state.videos.find((v) => v.id === id) : null;
+  if (!video || navigator.onLine === false || !(Date.now() / 1000 - getVideoCreatedAt(video) > GONE_MIN_AGE_SEC)) return;
+  const was = restingMedia[id] || { n: 0, at: 0, until: 0 };
+  if (Date.now() - was.at < GONE_VISIT_MS) return;
+  restingMedia[id] = { n: was.n + 1, at: Date.now(), until: was.n + 1 >= 2 ? Date.now() + GONE_REST_MS : 0 };
+  saveRestingMedia();
+}
+function noteMediaFound(id) {
+  if (!id || !restingMedia[id]) return;
+  delete restingMedia[id];
+  saveRestingMedia();
+}
+
 function probePublicMediaStatus(url) {
   if (typeof fetch !== 'function' || typeof AbortController === 'undefined') return Promise.resolve('transient');
   const ctrl = new AbortController();
@@ -1093,7 +1123,8 @@ async function resolvePublicFeedMedia(videoEl, url, hash, mirrors) {
   if (!videoEl) return false;
   const candidates = buildPublicMediaCandidates(url, hash, mirrors);
   const card = typeof videoEl.closest === 'function' ? videoEl.closest('[data-event-id]') : null;
-  const id8 = String(card?.getAttribute('data-event-id') || '').slice(0, 8);
+  const eventId = String(card?.getAttribute('data-event-id') || '');
+  const id8 = eventId.slice(0, 8);
   const timeoutMs = bootGate.released ? FEED_MEDIA_CANDIDATE_TIMEOUT_MS : BOOT_MEDIA_CANDIDATE_TIMEOUT_MS;
   const outcomes = [];
   videoEl.dataset.sosResolving = '1';
@@ -1113,6 +1144,7 @@ async function resolvePublicFeedMedia(videoEl, url, hash, mirrors) {
       const result = await tryPublicMediaCandidate(videoEl, candidate, timeoutMs);
       if (result === 'ok') {
         missesInRow.delete(mediaUrlHost(candidate));
+        noteMediaFound(eventId);
         videoEl.dataset.mediaSource = candidate;
         delete videoEl.dataset.sosResolving;
         armViewDrivenMediaPersist(videoEl, candidate, hash);
@@ -1130,6 +1162,7 @@ async function resolvePublicFeedMedia(videoEl, url, hash, mirrors) {
     }
     const statuses = await Promise.all(outcomes);
     const exhausted = statuses.length > 0 && statuses.every((s) => s === 'missing' || s === 'invalid');
+    if (!exhausted && statuses.includes('missing')) noteMediaNotFound(eventId);
     videoEl.__sosResolveError = new Error(exhausted ? 'media-candidates-exhausted' : 'media-candidates-transient-timeout');
     console.warn('[videos] media candidates failed', { id8, exhausted, statuses });
   } finally {
@@ -2713,8 +2746,8 @@ function saveFailedMediaBlacklist() {
 
 function isMediaUnavailable(videoOrId) {
   if (!videoOrId) return false;
-  if (typeof videoOrId === 'string') return failedMediaIds.has(videoOrId);
-  return !!(videoOrId.id && failedMediaIds.has(videoOrId.id));
+  const id = typeof videoOrId === 'string' ? videoOrId : videoOrId.id;
+  return !!id && (failedMediaIds.has(id) || isMediaResting(id));
 }
 
 function extractMediaHashFromEvent(event) {
@@ -2737,9 +2770,10 @@ function isEventBlockedByFailedMedia(event) {
     if (hash && cached && cached.has(hash)) {
       if (failedMediaIds.has(event.id)) failedMediaIds.delete(event.id);
       if (failedMediaHashes.has(hash)) failedMediaHashes.delete(hash);
+      noteMediaFound(event.id);
     }
   } catch (_) {}
-  return failedMediaIds.has(event.id);
+  return failedMediaIds.has(event.id) || isMediaResting(event.id);
 }
 
 function markMediaUnavailable(videoId, hash = null) {
@@ -2760,6 +2794,8 @@ window.addEventListener('sos-community-server', () => {
   failedMediaIds.clear();
   failedMediaHashes.clear();
   missingMediaUrls.clear();
+  restingMedia = {};
+  saveRestingMedia();
   saveFailedMediaBlacklist();
 });
 
