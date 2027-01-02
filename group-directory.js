@@ -273,8 +273,9 @@
         const e = validEntry({ networkTag: r.group.networkTag, url: r.group.url, name: r.name, category: (next.get(held) || r).category, requestId: r.requestId, admin: r.group.adminPubkey, on: false, isNew: true });
         next.delete(held);
         const have = e && next.get(e.id);
-        // One request cannot take over the row of another group.
-        if (e && (!have || (have.requestId === e.requestId && (have.url !== e.url || have.admin !== e.admin)))) next.set(e.id, have ? validEntry(Object.assign({}, have, { url: e.url, admin: e.admin })) : e);
+        // One request cannot take over the row of another group, and what was reported when a community was opened
+        // says nothing any more after the main admin decided about it (its admin key may have been replaced since).
+        if (e && (!have || (have.isNew && have.requestId === e.requestId && (have.url !== e.url || have.admin !== e.admin)))) next.set(e.id, have ? validEntry(Object.assign({}, have, { url: e.url, admin: e.admin })) : e);
       });
     });
   }
